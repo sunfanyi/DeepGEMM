@@ -225,6 +225,14 @@ static void routed_mega_moe_pre_dispatch(
     const torch::Tensor& x, const torch::Tensor& x_sf, const torch::Tensor& staged_topk_idx,
     const torch::Tensor& staged_topk_weights, const std::optional<int>& num_tokens);
 
+// Both ends use the allocation's immutable group decision. Recheck aliases
+// against the actual owner bank stride, independent of rank-local row counts.
+static bool mirror_fp4_rows(const Tensor& buffer, int ranks, int capacity, int topk, int hidden,
+                            const layout::MegaMoEStaging& staging) {
+    return can_mirror_fp4_rows(ranks, capacity, topk, hidden, staging.tokens) &&
+           py::getattr(py::cast(buffer), "_mega_moe_mirror_rows", py::bool_(false)).cast<bool>();
+}
+
 static void mega_moe_pre_dispatch(
     const torch::Tensor& x,
     const torch::Tensor& topk_idx,
@@ -295,8 +303,15 @@ static void mega_moe_pre_dispatch(
     } else {
         const auto b = get_mega_moe_layout(ranks, experts, capacity, topk, hidden, intermediate, staging_config);
         check_mega_moe_buffer(buffer, b);
+        const bool mirror = mirror_fp4_rows(buffer, ranks, capacity, topk, hidden, b.staging);
+        const auto config = select_fp4_dispatch(mirror, num_tokens, experts, topk,
+                                                mirror ? device_runtime->get_num_sms() : 0);
+        if (get_env<int>("show_log", 0)) {
+            printf("[mega_moe_dispatch] mirror:%d group:%d\n", config.mirror_rows, config.count_group);
+            fflush(stdout);
+        }
         mega_moe_pre_dispatch_impl<false>(x, topk_idx, topk_weights, pointers,
-            ranks, experts, capacity, rank, hidden, intermediate, topk, b.staging);
+            ranks, experts, capacity, rank, hidden, intermediate, topk, b.staging, config);
     }
 }
 
@@ -428,7 +443,8 @@ static void fp4_fp4_mega_moe(
         sym_buffer_ptrs, rank_idx, num_max_tokens_per_rank,
         num_experts_per_rank_with_replicas, num_tokens, num_topk, hidden, intermediate_hidden,
         activation_clamp, em, activation_kind,
-        situ_beta, situ_linear_beta, activation_alpha, fast_math);
+        situ_beta, situ_linear_beta, activation_alpha, fast_math,
+        mirror_fp4_rows(sym_buffer, num_ranks, num_max_tokens_per_rank, num_topk, hidden, mega_buffer.staging));
 }
 
 static void check_device() {
@@ -808,6 +824,11 @@ static void register_apis(pybind11::module_& m) {
     m.def("fp8_fp4_mega_moe", &fp8_fp4_mega_moe);
     m.def("bf16_fp4_mega_moe", &bf16_fp4_mega_moe);
     m.def("fp8_fp8_mega_moe", &fp8_fp8_mega_moe);
+    m.def("_fp4_mirror_candidate", [](int ranks, int experts, int capacity, int topk,
+                                      int hidden, int intermediate) {
+        const auto b = get_mega_moe_layout(ranks, experts, capacity, topk, hidden, intermediate, {});
+        return can_mirror_fp4_rows(ranks, capacity, topk, hidden, b.staging.tokens) && has_full_mxfp4_grid();
+    });
     m.def("fp4_fp4_mega_moe", &fp4_fp4_mega_moe);
     m.def("int8_int8_mega_moe", &int8_int8_mega_moe);
     m.def("mega_moe_pre_dispatch", &mega_moe_pre_dispatch);

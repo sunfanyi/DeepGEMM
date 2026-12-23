@@ -191,7 +191,7 @@ template <uint32_t SHAPE_N_, uint32_t SHAPE_K_,
           MegaMoEPhaseKind Stage, uint32_t kNumRanks_,
           uint32_t kNumCopyBlocks_ = 0, uint32_t kKTilesPerFlag_ = 0,
           uint32_t kSourceCapacity_ = 1, uint32_t kNumTopK_ = 1,
-          uint32_t kGroupSpan = 2>
+          uint32_t kGroupSpan = 2, bool kIndexedScatter = false>
 struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
     static constexpr uint32_t SHAPE_N = SHAPE_N_;
     static constexpr uint32_t SHAPE_K = SHAPE_K_;
@@ -251,6 +251,9 @@ struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
             // Reuse the block-granular metadata already produced for copy CTAs.
             num_aligned_m_blocks = params_.copy_grouped_layout[0];
             num_blocks = num_aligned_m_blocks * kNumNBlocks;
+        } else if constexpr (kIndexedScatter) {
+            num_aligned_m_blocks = params_.grouped_layout[0];
+            num_blocks = num_aligned_m_blocks * kNumNBlocks;
         }
     }
 
@@ -283,6 +286,18 @@ struct SM89MegaMoEScheduler : MegaMoEGemm1Scheduler {
                 n_block_idx = kNumNBlocks;
                 return false;
             }
+        } else if constexpr (kIndexedScatter) {
+            // L1 already emitted one entry per non-empty M tile. Resolve the
+            // expert before swizzling within it, preserving the scatter order.
+            if (next_block_idx >= num_blocks) return false;
+            const auto* entries = reinterpret_cast<const uint4*>(params.grouped_layout) + 1;
+            const uint4 entry = entries[next_block_idx / kNumNBlocks];
+            curr_group_idx = entry.x;
+            curr_group_m = entry.y;
+            curr_cumsum = entry.z;
+            curr_cumsum_m = entry.w;
+            get_swizzled_block_idx(math::ceil_div(entry.y, BLOCK_M),
+                next_block_idx - entry.z * kNumNBlocks, m_block_idx, n_block_idx);
         } else {
             return fetch_scatter_work<kGroupSpan>(*this, next_block_idx, m_block_idx, n_block_idx);
         }

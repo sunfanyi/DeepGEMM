@@ -139,18 +139,22 @@ public:
         uint32_t num_tokens;
         layout::SymBuffer<> sym_buffer;
         layout::MegaMoEStaging staging;
+        Fp4PreDispatchConfig config;
     };
 
     static std::string generate_impl(const Args& args) {
         return fmt::format(R"(
+#define DG_MEGAMOE_MIRROR_ROWS {}
 #include <deep_gemm/impls/mega_moe_pre_dispatch.cuh>
 using TopkIdx = {};
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_pre_dispatch<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, TopkIdx, {}>);
+    auto ptr = reinterpret_cast<void*>(&deep_gemm::mega_moe_pre_dispatch<{}, {}, {}, {}, {}, {}, {}, {}, {}, {}, TopkIdx, {}, {}>);
 }}
-)", args.topk_idx.scalar_type() == torch::kInt32 ? "int32_t" : "int64_t", Int8,
+)", static_cast<int>(args.config.mirror_rows),
+    args.topk_idx.scalar_type() == torch::kInt32 ? "int32_t" : "int64_t", Int8,
     args.hidden, args.num_topk, args.num_max_tokens_per_rank, args.num_ranks, args.num_experts, args.intermediate_hidden,
-    args.staging.scales, args.staging.counts, args.staging.tokens, is_bf16x8_aligned(args.hidden_states));
+    args.staging.scales, args.staging.counts, args.staging.tokens, is_bf16x8_aligned(args.hidden_states),
+    args.config.count_group);
     }
 
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
@@ -164,13 +168,14 @@ static void mega_moe_pre_dispatch_impl(
     const torch::Tensor& hidden_states, const torch::Tensor& topk_idx, const torch::Tensor& topk_weights,
     const std::vector<int64_t>& sym_buffer_ptrs,
     int num_ranks, int num_experts, int num_max_tokens_per_rank, int rank_idx,
-    int hidden, int intermediate_hidden, int num_topk, const layout::MegaMoEStaging& staging) {
+    int hidden, int intermediate_hidden, int num_topk, const layout::MegaMoEStaging& staging,
+    Fp4PreDispatchConfig config = {}) {
     using Runtime = MegaMoEPreDispatchRuntime<Int8>;
     typename Runtime::Args args{hidden, num_topk, num_max_tokens_per_rank, num_ranks, num_experts, intermediate_hidden,
         {dim3(1), dim3(256), 0}, hidden_states.data_ptr(), topk_idx, topk_weights.data_ptr<float>(),
-        static_cast<uint32_t>(hidden_states.size(0)), layout::SymBuffer<>(sym_buffer_ptrs, rank_idx), staging};
+        static_cast<uint32_t>(hidden_states.size(0)), layout::SymBuffer<>(sym_buffer_ptrs, rank_idx), staging, config};
     const auto runtime = compiler->build(Runtime::kName, Runtime::generate(args));
-    const int count_blocks = num_experts / num_ranks;
+    const int count_blocks = num_experts / num_ranks / config.count_group;
     const int resident = get_kernel_occupancy(runtime, 256, 0) * device_runtime->get_prop()->multiProcessorCount;
     const int token_blocks = std::max(1, std::min(static_cast<int>(args.num_tokens), std::max(1, resident - count_blocks)));
     args.launch_args.grid_dim.x = count_blocks + token_blocks;

@@ -125,6 +125,14 @@ class SymmBuffer:
                 else symm_mem.rendezvous(self.buffer, group=group)
             )
             self.buffer.zero_()
+            if mma_type == 'fp4xfp4' and self.num_ranks == 2:
+                # Both peers must agree on the protocol before graph capture.
+                # Vote even when this rank lacks bank space or has a reduced CU budget.
+                eligible = _C._fp4_mirror_candidate(*size_args[:6])
+                device = 'cpu' if dist.get_backend(group) == 'gloo' else self.buffer.device
+                vote = torch.tensor([int(eligible)], device=device, dtype=torch.int32)
+                dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
+                self.buffer._mega_moe_mirror_rows = bool(vote.item())
             self.group.barrier()
             torch.cuda.synchronize()
         else:

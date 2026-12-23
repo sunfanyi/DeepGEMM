@@ -23,6 +23,7 @@ from datetime import timedelta
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
@@ -1061,6 +1062,128 @@ def test_mega_moe(case, fast_math, mega_moe_group):
     _run_mega_moe(case, mega_moe_group, verbose=False,
                   reference_tokens=0 if case.name.startswith("smoke") else case.reference_tokens,
                   fast_math=fast_math)
+
+
+def _replay_fp4_dispatch_scatter(case, group, tokens, l1, l2, rng, capfd):
+    rank, world = dist.get_rank(), dist.get_world_size()
+    source = torch.randn(tokens, case.hidden, dtype=torch.bfloat16, device="cuda", generator=rng) * .5
+    balanced = _make_routes(case, tokens, rng)
+    weights = torch.rand(tokens, case.topk, device="cuda", generator=rng).softmax(-1)
+    x, ids, y = source.clone(), balanced.clone(), torch.empty_like(source)
+    hot = torch.arange(case.topk, device="cuda")
+    remote = hot + ((rank + 1) % world) * (case.experts // world)
+    # Force both banks to carry different data for the same remote experts,
+    # then move all work to rank zero, drain all routes and restore traffic.
+    routes = (remote, remote, remote, hot, torch.full_like(hot, -1), balanced)
+
+    def run(buffer):
+        _pre_dispatch(x, ids, weights, buffer)
+        deep_gemm.fp4_fp4_mega_moe(y, l1, l2, buffer)
+        return y
+
+    def compile_and_log(buffer):
+        capfd.readouterr()
+        with patch.dict(os.environ, show_log="1"):
+            _compile_kernels(lambda: run(buffer))
+        torch.cuda.synchronize()
+        dist.barrier()
+        return capfd.readouterr().out
+
+    def play(forward):
+        results = []
+        for step, route in enumerate(routes):
+            # A power-of-two rescale can leave every packed FP4 byte intact.
+            x.copy_(source.roll(step, dims=1))
+            ids.copy_(route)
+            y.fill_(float("nan"))
+            forward()
+            results.append(y.clone())
+        return results
+
+    args = (group, case.experts, case.capacity, case.topk, case.hidden, case.intermediate)
+    buf = deep_gemm.SymmBuffer(*args)
+    # A single negative vote must force both peers back to pulling rows.
+    with patch.object(deep_gemm._C, "_fp4_mirror_candidate", return_value=rank != 0):
+        baseline = deep_gemm.SymmBuffer(*args)
+    graph = None
+    try:
+        with patch.dict(os.environ, DG_MEGAMOE_SPLIT_SYNC="0"):
+            log = compile_and_log(buf)
+            graph, _ = _capture_pipeline(lambda: run(buf))
+            # No eager calls or host barriers between replays.
+            actual = play(graph.replay)
+        # Split synchronization preserves the original scatter scheduling.
+        with patch.dict(os.environ, DG_MEGAMOE_SPLIT_SYNC="0" if world == 2 else "1"):
+            base_log = compile_and_log(baseline)
+            expected = play(lambda: run(baseline))
+    finally:
+        torch.cuda.synchronize()
+        del graph
+        buf.destroy()
+        baseline.destroy()
+
+    return tokens, actual, expected, log, base_log
+
+
+def _check_fp4_dispatch_scatter(case, tokens, actual, expected, log, base_log):
+    rank, world = dist.get_rank(), dist.get_world_size()
+    for step, (out, ref) in enumerate(zip(actual, expected)):
+        assert out.isfinite().all(), (rank, tokens, step)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0,
+                                   msg=lambda m: f"rank={rank} tokens={tokens} step={step}\n{m}")
+    assert torch.count_nonzero(actual[-2]) == 0
+    if tokens:
+        assert not torch.equal(actual[0], actual[2]), "remote rows did not change after bank reuse"
+    if world == 2:
+        dense = tokens * case.topk >= case.experts * 256
+        group_size = 8 if dense and deep_gemm.get_num_sms() <= case.experts // 2 else 1
+        assert f"[mega_moe_dispatch] mirror:1 group:{group_size}" in log, log
+        assert "[mega_moe_dispatch] mirror:0 group:1" in base_log, base_log
+        return False
+
+    # Verify the compiled paths, including the mismatched M-tile fallback.
+    assert "[mega_moe_scatter] bn:128 indexed:0" in base_log, base_log
+    copy = re.search(r"\[mega_moe_copy\] ctas:\d+ bm:(\d+)", log)
+    scatter = re.search(r"\[mega_moe_scatter\] bn:(128|256) indexed:([01]) bm:(\d+)", log)
+    assert copy and scatter, log
+    indexed = scatter[2] == "1"
+    same_tile = copy[1] == scatter[3]
+    assert indexed == (same_tile and copy[1] != "256"), log
+    if tokens * case.topk == 256 * (case.experts // world):
+        assert not same_tile, log
+    return indexed and scatter[1] == "256"
+
+
+def test_mega_moe_smoke_fp4_dispatch_scatter(mega_moe_group, capfd):
+    """Run with 2, 8 or 16 ranks and compare full BF16 outputs to the fallback."""
+    case = replace(next(c for c in CASES if c.name == "smoke_remote_copy"), worlds=(2, 8, 16))
+    case.require_world()
+    rank, world = dist.get_rank(), dist.get_world_size()
+    groups = case.experts // world
+    if world == 2:
+        # Vary the FFN width while keeping the packed input size fixed.
+        case = replace(case, intermediate=768)
+        # A rank with zero source rows must still serve incoming experts.
+        counts = ((160, 143), (0, 160), (8193, 160))
+    else:
+        # At 256 rows per expert L1 uses BM256, while L2 still uses BM128.
+        # Mix both schedulers in one replay and share capacity across shapes.
+        wide_rows = 256 * groups // case.topk
+        case = replace(case, capacity=wide_rows)
+        counts = ((64,), (96,), (192,), (384,), (96, 192, 384, wide_rows))
+    rng = torch.Generator(device="cuda").manual_seed(617 + rank)
+    w1 = _make_weights(groups, 2 * case.intermediate, case.hidden, .5, rng)
+    w2 = _make_weights(groups, case.hidden, case.intermediate, .125, rng)
+    l1, l2, _ = _transform_weights(w1, w2, case.activation)
+    # Finish peer collectives before running rank-local assertions.
+    runs = []
+    for rows in counts:
+        shape = replace(case, capacity=max(rows)) if world == 2 else case
+        runs.append(_replay_fp4_dispatch_scatter(
+            shape, mega_moe_group, rows[rank % len(rows)], l1, l2, rng, capfd))
+    hits = [_check_fp4_dispatch_scatter(case, *run) for run in runs]
+    if world != 2:
+        assert any(hits), "no replay exercised wide scatter with tile index reuse"
 
 
 @pytest.mark.parametrize("hidden", [3072, 4608], ids=["one_stripe", "multiple_stripes"])

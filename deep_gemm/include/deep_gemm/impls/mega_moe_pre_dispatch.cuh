@@ -107,7 +107,8 @@ __device__ __forceinline__ void broadcast_token_scales(
 // Claim routes and publish quantized source rows through one round protocol.
 template <bool Int8, int Hidden, int TopK, uint32_t SourceCapacity,
           uint32_t NumRanks, uint32_t NumExperts, int Intermediate,
-          int64_t StagingScales, int64_t StagingCounts, int64_t StagingTokens, typename TopkIdx, bool kInputAligned>
+          int64_t StagingScales, int64_t StagingCounts, int64_t StagingTokens, typename TopkIdx, bool kInputAligned,
+          uint32_t CountGroup = 1>
 __global__ void mega_moe_pre_dispatch(
     const __ppu_bfloat16* __restrict__ input,    // [num_tokens, Hidden]
     const TopkIdx* __restrict__ topk_ids,       // [num_tokens, topk]
@@ -154,7 +155,8 @@ __global__ void mega_moe_pre_dispatch(
 
     constexpr uint32_t kNumLocalExperts = NumExperts / NumRanks;
     uint32_t rank_idx = sym_buffer.rank_idx;
-    constexpr uint32_t kCountBlocks = kNumLocalExperts;
+    static_assert(kNumLocalExperts % CountGroup == 0 && NumRanks * CountGroup <= 256);
+    constexpr uint32_t kCountBlocks = kNumLocalExperts / CountGroup;
     uint32_t generation = 0;
     __shared__ uint32_t s_generation;
     __shared__ uint32_t s_scale_batch[2]; // current batch sender, sticky sender for release
@@ -192,8 +194,8 @@ __global__ void mega_moe_pre_dispatch(
     __shared__ uint32_t s_slot[TopK];
     __shared__ int s_expert[TopK];
     __shared__ bool s_push_scale[TopK];
-    // Each dedicated count CTA accumulates one local expert across all ranks.
-    __shared__ uint32_t s_pushed_counts[NumRanks];
+    // Owner-major histogram. Each CTA owns the same local expert range on every rank.
+    __shared__ uint32_t s_pushed_counts[NumRanks * CountGroup];
 
     if constexpr (Int8)
         if (threadIdx.x == 0)
@@ -204,9 +206,9 @@ __global__ void mega_moe_pre_dispatch(
     int token_block_count = static_cast<int>(gridDim.x) -
         static_cast<int>(kCountBlocks);
 
-    // One CTA per local expert counts routes; Phase 3 releases the counts.
+    // Each count CTA scans the route table once. Phase 3 releases every writer.
     if (is_count_cta) {
-        if (threadIdx.x < NumRanks)
+        if (threadIdx.x < NumRanks * CountGroup)
             s_pushed_counts[threadIdx.x] = 0u;
         __syncthreads();
         generation = s_generation;
@@ -230,28 +232,30 @@ __global__ void mega_moe_pre_dispatch(
             }
         }
         const uint32_t num_routes = num_tokens * TopK;
-        const uint32_t local_expert = blockIdx.x;
+        const uint32_t first_expert = blockIdx.x * CountGroup;
         for (uint32_t i = threadIdx.x; i < num_routes; i += blockDim.x) {
             const auto route = __ldg(topk_ids + i);
             if (route >= 0 && uint64_t(route) < NumExperts) {
                 const uint32_t expert = static_cast<uint32_t>(route);
                 const uint32_t owner = expert / kNumLocalExperts;
-                if (expert - owner * kNumLocalExperts == local_expert)
-                    atomicAdd(s_pushed_counts + owner, 1u);
+                const uint32_t offset = expert - owner * kNumLocalExperts - first_expert;
+                if (offset < CountGroup)
+                    atomicAdd(s_pushed_counts + owner * CountGroup + offset, 1u);
             }
         }
         __syncthreads();
-        if (threadIdx.x < NumRanks) {
+        if (threadIdx.x < NumRanks * CountGroup) {
             auto* counts = buffers.staging_counts[generation & 1u].template data<uint32_t>(base);
-            __stbl(sym_buffer.map(counts, threadIdx.x) + sym_buffer.rank_idx * kNumLocalExperts + local_expert,
+            const uint32_t owner = threadIdx.x / CountGroup;
+            const uint32_t local = first_expert + threadIdx.x % CountGroup;
+            __stbl(sym_buffer.map(counts, owner) + sym_buffer.rank_idx * kNumLocalExperts + local,
                    s_pushed_counts[threadIdx.x]);
         }
-        auto* ids = buffers.topk_idx.template data<int64_t>(base);
-        auto* weights = buffers.topk_weights.template data<float>(base);
+        // The count CTAs also clear the unused capacity, so use their new stride.
         for (uint32_t slot = num_routes + blockIdx.x * blockDim.x + threadIdx.x;
-             slot < SourceCapacity * TopK; slot += kNumLocalExperts * blockDim.x) {
-            ids[slot] = -1;
-            weights[slot] = 0.0f;
+             slot < SourceCapacity * TopK; slot += kCountBlocks * blockDim.x) {
+            routing_topk_ids[slot] = -1;
+            routing_topk_weights[slot] = 0.0f;
         }
     }
     // Each token CTA handles several tokens, then releases them once in Phase 3.
@@ -392,6 +396,24 @@ __global__ void mega_moe_pre_dispatch(
                             constexpr int kScaleVectors = kScales / 8;
                             for (int v = lane_id; v < kScaleVectors; v += 32)
                                 __stbl(scale_dst + v, scale_src[v]);
+#if DG_MEGAMOE_MIRROR_ROWS
+                            // One elected scale writer per peer and token. There is
+                            // a single remote sender, so the inactive token bank
+                            // holds one packed row per source token. Last round's
+                            // scatter join retires all reads of that bank.
+                            static_assert(NumRanks == 2 && !Int8 && kRowBytes % (32 * sizeof(int4)) == 0);
+                            static_assert(StagingTokens >= int64_t(SourceCapacity) * kRowBytes);
+                            if (owner != rank_idx) {
+                                auto* mirror = sym_buffer.map(staging_tokens, owner) +
+                                    ((generation & 1u) ^ 1u) * kTokenStride;
+                                auto* out = reinterpret_cast<int4*>(mirror) +
+                                    uint64_t(token_idx) * (kRowBytes / 16);
+                                const auto* packed = reinterpret_cast<const int4*>(s_data);
+                                #pragma unroll
+                                for (int v = lane_id; v < kRowBytes / 16; v += 32)
+                                    __stbl(out + v, packed[v]);
+                            }
+#endif
                         }
                     }
                     // Token metadata shares the scales' release and arrival flag.

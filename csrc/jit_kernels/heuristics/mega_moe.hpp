@@ -57,12 +57,47 @@ struct MegaMoEL1Config : MegaMoEPhaseConfig {
     int copy_blocks, k_tiles_per_flag;
 };
 
-struct MegaMoEL2Config : MegaMoEPhaseConfig {};
+struct MegaMoEL2Config : MegaMoEPhaseConfig {
+    bool indexed_scatter = false;
+};
 
 struct MegaMoEConfig {
     MegaMoEL1Config l1;
     MegaMoEL2Config l2;
 };
+
+// The SM89 copy and dispatch grids assume the full physical CU budget.
+inline bool has_full_mxfp4_grid() {
+    const auto prop = device_runtime->get_prop();
+    return prop->major == 8 && prop->minor == 9 && prop->multiProcessorCount > 0 &&
+           device_runtime->get_num_sms() == prop->multiProcessorCount;
+}
+
+constexpr bool can_mirror_fp4_rows(int ranks, int capacity, int topk, int hidden, int64_t token_bank_bytes) {
+    // One remote source fits in the retired metadata bank. The local bypass
+    // load needs complete 32-lane int4 waves. A single route has no reuse.
+    constexpr int wave_bytes = 32 * 16;
+    return ranks == 2 && topk > 1 && capacity > 0 && hidden > 0 &&
+           hidden % (2 * wave_bytes) == 0 && int64_t(capacity) * (hidden / 2) <= token_bank_bytes;
+}
+
+struct Fp4PreDispatchConfig {
+    int count_group = 1;
+    bool mirror_rows = false;
+};
+
+constexpr Fp4PreDispatchConfig select_fp4_dispatch(bool mirror_rows, int tokens, int experts,
+                                                  int topk, int num_sms) {
+    // Only the local count grid may vary with the batch length. Budget one
+    // counter per warp and rank when ungrouped scans fill the grid and
+    // average at least one route per thread per expert.
+    constexpr int threads = 256;
+    constexpr int group = threads / 32;
+    const int local_experts = experts / 2;
+    const bool group_counts = mirror_rows && local_experts >= num_sms && local_experts % group == 0 &&
+                              int64_t(tokens) * topk >= int64_t(experts) * threads;
+    return {group_counts ? group : 1, mirror_rows};
+}
 
 struct ReduceConfig {
     int column_splits = 1;
@@ -246,6 +281,12 @@ static std::optional<MegaMoEL1Config> compact_fp4_l1(
     return MegaMoEL1Config{tile, select_l1_copy_blocks(expected_m, n, k, groups, tile, stripe), stripe};
 }
 
+static void fit_scatter_storage(MegaMoEPhaseConfig& config) {
+    // Scatter needs two accumulator tiles in addition to the mainloop resource contract.
+    config.smem_size = std::max(config.smem_size, 2 * (config.block_m / config.warp_m) *
+                                16 * config.block_n * static_cast<int>(sizeof(float)));
+}
+
 static MegaMoEL2Config get_l2_config(
     int shape_m, int expected_m, int n, int k, int num_experts_per_rank, int num_sms) {
     auto config = make_phase_config(deep_gemm_fp4_common::get_best_configs(
@@ -260,16 +301,15 @@ static MegaMoEL2Config get_l2_config(
             config.num_stages, config.block_m, config.block_n, config.warp_m, config.warp_n,
             config.block_k, n, false, false));
     DG_HOST_ASSERT(config.block_n == 128 || config.block_n == 256);
-    // Scatter needs two accumulator tiles in addition to the mainloop resource contract.
-    config.smem_size = std::max(config.smem_size, 2 * (config.block_m / config.warp_m) *
-                                16 * config.block_n * static_cast<int>(sizeof(float)));
+    fit_scatter_storage(config);
     return {config};
 }
 
 static MegaMoEConfig get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
-    int hidden, int intermediate_hidden, int expected_m, int num_sms) {
-    return {
+    int hidden, int intermediate_hidden, int expected_m, int num_sms,
+    bool split_sync, bool replicas) {
+    MegaMoEConfig config{
         get_l1_config(expected_m * num_experts_per_rank,
             intermediate_hidden * 2, hidden / 2, num_experts_per_rank,
             num_sms, num_ranks, expected_m),
@@ -277,6 +317,46 @@ static MegaMoEConfig get_mega_moe_config(
             hidden, intermediate_hidden / 2, num_experts_per_rank,
             num_sms)
     };
+    auto& [up, down] = config;
+    if (num_ranks <= 1 || replicas || split_sync || !has_full_mxfp4_grid())
+        return config;
+
+    // The warp pipeline splits a wide M tile into two panels. Only the
+    // ordinary grid can consume the copy scheduler's exact block indices.
+    down.indexed_scatter = up.block_m == down.block_m && down.block_m != 256;
+
+    // Estimate slots before JIT. Larger accumulator fragments reduce the
+    // register budget from four to two CTAs, even if shared memory fits more.
+    constexpr int smem = deep_gemm_fp4_common::kPpuSmemCapacity;
+    const int warps = (up.block_m / up.warp_m) * (up.block_n / up.warp_n);
+    const int register_limit = up.warp_m * up.warp_n >= 64 * 64 ? 2 : 4;
+    const int slots = num_sms * std::min({register_limit, 32 / warps, smem / up.smem_size});
+    // The uniform estimate includes one guard row. For a single wave of
+    // single-stripe copies favor remote read latency over steady-state supply.
+    const int tiles = num_experts_per_rank * ceil_div(std::max(1, expected_m - 1), up.block_m);
+    if (tiles > slots || hidden / 2 > up.k_tiles_per_flag * up.block_k)
+        return config;
+
+    // Reserve at least two slots for scale preparation and compute per
+    // copy CTA. Round the budget down to limit the number of JIT variants.
+    int budget = 1;
+    while (budget * 6 <= slots) budget *= 2;
+    up.copy_blocks = std::max(up.copy_blocks, std::min({budget, num_experts_per_rank, num_sms - 1}));
+
+    // A complete 512-byte warp store replaces two half-width scatter
+    // stores. Keep at most eight warps and room for a second resident CTA.
+    if (down.block_n == 128 && hidden % 256 == 0 && down.block_m <= 128 && down.warp_n == 64) {
+        auto wide = down;
+        wide.block_n = 256;
+        wide.warp_m = std::max(wide.warp_m, wide.block_m / 2);
+        wide.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+            wide.num_stages, wide.block_m, wide.block_n, wide.warp_m, wide.warp_n,
+            wide.block_k, hidden, false, false));
+        fit_scatter_storage(wide);
+        if (wide.smem_size <= smem / 2)
+            down = wide;
+    }
+    return config;
 }
 
 // Split-copy uses eight vector-CU warps independently of the MMA tile width.

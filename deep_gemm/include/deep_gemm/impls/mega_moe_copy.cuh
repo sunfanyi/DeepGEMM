@@ -49,7 +49,16 @@ __device__ __forceinline__ void build_copy_row_map(
         const uint64_t source_index = (uint64_t(expert_local) * NumRanks + owner) * SourceCapacity +
             (query - begin);
         const uint32_t source_token = __ldbl(token_topk + source_index) / TopK;
+#if DG_MEGAMOE_MIRROR_ROWS
+        // Keep the same route order and rank partitions. The peer published
+        // its unique source rows through the scales' release and arrival.
+        static_assert(NumRanks == 2 && RowBytes % (32 * sizeof(int4)) == 0);
+        const auto* mirror = reinterpret_cast<const uint8_t*>(sched.dispatch_token_topk) +
+            ((generation & 1u) ^ 1u) * sched.staging.tokens;
+        const uint8_t* source = owner == sched.sym_buffer.rank_idx ? sched.dispatch_data : mirror;
+#else
         const uint8_t* source = sched.sym_buffer.map(sched.dispatch_data, owner);
+#endif
         metadata.row_addr[row] = reinterpret_cast<uint64_t>(source) +
             static_cast<uint64_t>(source_token) * RowBytes;
     }
@@ -78,9 +87,15 @@ __device__ __host__ inline constexpr uint32_t pbulk_row_depth(uint32_t cpr) {
 template <bool UseRemote>
 __device__ __forceinline__ int4 ld_bulk_class(const int4* ptr) {
     uint4 v;
-    if constexpr (UseRemote)
+    if constexpr (UseRemote) {
+#if DG_MEGAMOE_MIRROR_ROWS
+        // The other rank used uncached stores. Supply the common warp base
+        // for the matching local bypass-load, just like the scatter reducer.
+        v = __ppu_global_ldbl_bulk_b32x4(ptr - (threadIdx.x & 31u));
+#else
         v = __ppu_remote_load_bulk_b32x4(ptr);
-    else
+#endif
+    } else
         v = __ppu_global_ldcg_bulk_b32x4(ptr);
     return *reinterpret_cast<const int4*>(&v);
 }
@@ -300,6 +315,9 @@ __device__ void run_copy_block(
         kTailVectors % kPBulkLanes != 0;
 
     static_assert(NumThreads % 32 == 0, "bulk copy requires complete warps");
+#if DG_MEGAMOE_MIRROR_ROWS
+    static_assert(!kHalfLastStripe, "Mirrored rows require full 512-byte waves");
+#endif
 
     for (uint32_t mb = blockIdx.x; mb < total_m_blocks; mb += num_copy) {
         uint4 gl = (reinterpret_cast<const uint4*>(sched.copy_grouped_layout) + 1)[mb];

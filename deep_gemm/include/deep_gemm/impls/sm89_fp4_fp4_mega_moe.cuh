@@ -33,7 +33,8 @@ template <int N, int K, int BM, int BN, int BK, int WM, int WN,
           bool WarpPipeline = false,
           GatedActivation Activation = GatedActivation::SwiGLU,
           bool kHasLinearBeta = true, bool FastMath = true, bool HasReplicas = false,
-          bool AdaptiveRows = false, sched::Fp4L1Grid Grid = sched::Fp4L1Grid::Single>
+          bool AdaptiveRows = false, sched::Fp4L1Grid Grid = sched::Fp4L1Grid::Single,
+          bool IndexedScatter = false>
 struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
@@ -96,9 +97,10 @@ struct MegaMoEMxfp4Kernel {
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
         Ranks, WideScatterOffset, WarpPipeline>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
+    static_assert(!IndexedScatter || (!kIsLinear1 && !WarpPipeline && !HasReplicas));
     using Scheduler = sched::SM89MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
-        Ranks, CopyBlocks, KTilesPerFlag, SourceCapacity, TopK>;
+        Ranks, CopyBlocks, KTilesPerFlag, SourceCapacity, TopK, 2, IndexedScatter>;
     using Rows = sched::Fp4L1Rows;
     static constexpr bool kCompact = Grid == sched::Fp4L1Grid::Compact;
     static constexpr bool kPair = kCompact && K / BK <= KTilesPerFlag;
