@@ -6,6 +6,7 @@
 #include <cutlass/numeric_conversion.h>
 
 #include <deep_gemm/comm/barrier.cuh>
+#include <deep_gemm/impls/fp4_l1_choice.cuh>
 #include <deep_gemm/common/exception.cuh>
 #include <deep_gemm/layout/mega_moe.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
@@ -431,8 +432,22 @@ __global__ void mega_moe_pre_dispatch(
     bool pushed_scales = false;
     if constexpr (Int8)
         pushed_scales = !is_count_cta && token_block_idx < num_tokens && s_scale_batch[1] != 0;
-    comm::pre_dispatch_release<NumRanks, NumExperts>(
-        *base, sym_buffer, generation, is_count_cta || warp_id < TopK || pushed_scales);
+    const bool retired = comm::pre_dispatch_release<NumRanks, NumExperts, !Int8>(
+        *base, sym_buffer, generation, is_count_cta || warp_id < TopK || pushed_scales, num_tokens * TopK);
+    if constexpr (!Int8 && sched::Fp4L1Rows::select_in_dispatch(NumRanks)) {
+        // Every local writer has already retired and the elected block
+        // has notified the peers. Wait only on the existing arrival slots.
+        constexpr uint64_t cap = uint64_t(NumRanks) * SourceCapacity;
+        const uint64_t estimate = uint64_t(num_tokens) * TopK / kNumLocalExperts;
+        const uint64_t mean = estimate < cap ? estimate : (cap ? cap - 1 : 0);
+        constexpr auto panel = sched::Fp4L1Rows::kCompact;
+        if (retired && mean >= panel && mean < 3 * panel) {
+            __syncthreads();
+            select_fp4_grid<NumRanks>(base, sym_buffer,
+                buffers.staging_counts[0].template data<uint32_t>(base),
+                buffers.staging_counts[1].template data<uint32_t>(base), kNumLocalExperts, generation);
+        }
+    }
 }
 
 }  // namespace deep_gemm

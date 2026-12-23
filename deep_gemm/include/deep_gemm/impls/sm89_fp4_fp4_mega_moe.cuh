@@ -18,6 +18,7 @@
 #include <deep_gemm/epilogue/fp4_epilogue_silu_and_mul_post_quant.cuh>
 #include <deep_gemm/epilogue/mega_moe_l2_epilogue.cuh>
 #include <deep_gemm/impls/fp4_mega_moe_dispatch.cuh>
+#include <deep_gemm/impls/fp4_l1_choice.cuh>
 #include <deep_gemm/impls/fp4_mega_moe_pair.cuh>
 #include <deep_gemm/mma/fp4_mma_overlap_prologue.cuh>
 #include <deep_gemm/comm/barrier.cuh>
@@ -107,6 +108,14 @@ struct MegaMoEMxfp4Kernel {
                   N % BN == 0 && K % BK == 0), "invalid compact L1 geometry");
 
     struct Kernel {
+        static constexpr bool kInlineSelection = sched::Fp4L1Rows::select_in_dispatch(Ranks);
+        CUTLASS_DEVICE static bool selected(layout::MegaMoESignals* signals) {
+            // The previous launch has published one local decision. The exact
+            // empty marker also skips a fixed grid, keeping the L2 protocol paired.
+            const uint32_t choice = __ldbl(&signals->fp4_compact_l1);
+            if constexpr (Grid == sched::Fp4L1Grid::Single) return choice != comm::kEmptyGrid;
+            return choice == uint32_t(kCompact);
+        }
         using ProblemShape = Shape<int, int, int, int>;
         using TileShape = typename Mainloop::TileShape;
         using MainloopArguments = typename Mainloop::ArgumentsBase;
@@ -345,9 +354,7 @@ struct MegaMoEMxfp4Kernel {
                                       const SchedulerParams& scheduler_params, layout::MegaMoESignals* signals,
                                       char* smem_buf, const MegaMoEReplicaWeights& replicas, uint32_t generation,
                                       const layout::SymBuffer<Ranks>* scatter_buffer = nullptr) {
-            if constexpr (Grid != sched::Fp4L1Grid::Single) {
-                // The other grid must not advance the generation, touch the
-                // work queue, publish copy flags or update receive statistics.
+            if constexpr (!kInlineSelection && Grid != sched::Fp4L1Grid::Single) {
                 if (bool(__ldbl(&signals->fp4_compact_l1)) != kCompact) return;
             }
             if constexpr (kIsLinear1) {
@@ -542,6 +549,9 @@ __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMul
 void sm89_fp4_fp4_mega_moe_l1(typename Kernel::MainloopArguments mainloop, typename Kernel::EpilogueParams epilogue,
                               typename Kernel::SchedulerParams scheduler, layout::MegaMoESignals* signals,
                               MegaMoEReplicaWeights replicas) {
+    // Skip inactive blocks before the generation read.
+    if constexpr (Kernel::kInlineSelection)
+        if (!Kernel::selected(signals)) return;
     extern __shared__ char smem[];
     Kernel op;
     op(mainloop, epilogue, scheduler, signals, smem, replicas, resolve_fused_round_generation(*signals));
@@ -569,7 +579,16 @@ void sm89_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, typen
     extern __shared__ char smem[];
     const uint32_t generation = __ldbl(signals->preprocess_ready) & ~kPreprocessMetadataReadyBit;
     Kernel op;
-    op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
+    bool empty = false;
+    if constexpr (sched::Fp4L1Rows::select_in_dispatch(Ranks))
+        empty = __ldbl(&signals->fp4_compact_l1) == comm::kEmptyGrid;
+    if (empty) {
+        // Preserve the generation, scatter rendezvous and original reduction.
+        comm::scatter_release<Ranks>(*signals, scatter_buffer, gridDim.x, blockIdx.x,
+                                     threadIdx.x, generation, false);
+    } else {
+        op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
+    }
     if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
         comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation,
                                         reinterpret_cast<uint32_t*>(smem));

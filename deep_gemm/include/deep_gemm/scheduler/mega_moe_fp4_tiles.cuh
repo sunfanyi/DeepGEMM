@@ -13,6 +13,17 @@ struct Fp4L1Rows {
     static constexpr uint32_t kWide = 2 * kCompact;
     static constexpr uint32_t kTail = 32;  // One atom per M warp.
 
+    // Each warp in the standalone selector handles a destination rank.
+    // The final dispatch CTA can poll at most one warp of source ranks.
+    static constexpr int kSelectorThreads = 256;
+    static constexpr int kWarpSize = 32;
+#if defined(__HGGC__)
+    __host__ __device__
+#endif
+    static constexpr bool select_in_dispatch(int ranks) {
+        return ranks > kSelectorThreads / kWarpSize && ranks <= kWarpSize;
+    }
+
     uint32_t compact = 0, wide = 0;
 
 #if defined(__HGGC__)

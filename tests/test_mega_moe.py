@@ -1068,8 +1068,10 @@ def test_mega_moe_smoke_routed_fp4_l1(mega_moe_group, hidden):
     """Replay compact, paired, wide and empty routes against the ordinary full pipeline."""
     rank, world = dist.get_rank(), dist.get_world_size()
     groups, topk, tokens = 16, 4, 512
-    case = MegaMoECase("routed_l1", hidden, 1536, groups * world, topk, 2 * tokens,
-                       activation="situ", situ_beta=4., situ_linear_beta=25., worlds=(2, 4, 8))
+    # Keep the masked reference above both selection boundaries.
+    extent = 4 * tokens if world == 16 else 2 * tokens
+    case = MegaMoECase("routed_l1", hidden, 1536, groups * world, topk, extent,
+                       activation="situ", situ_beta=4., situ_linear_beta=25., worlds=(2, 4, 8, 16))
     case.require_world()
     rng = torch.Generator(device="cuda").manual_seed(71 + rank)
     x = torch.randn(case.capacity, hidden, dtype=torch.bfloat16, device="cuda", generator=rng) * .5
@@ -1094,7 +1096,7 @@ def test_mega_moe_smoke_routed_fp4_l1(mega_moe_group, hidden):
 
     graph = None
     try:
-        # Doubling the physical extent with masked rows takes the ordinary
+        # Padding the physical extent with masked rows takes the ordinary
         # dispatch path while retaining the same inputs and numerical contract.
         _compile_kernels(lambda: run(tokens), lambda: run(case.capacity))
         graph, result = _capture_pipeline(lambda: run(tokens))
@@ -1137,6 +1139,42 @@ def test_mega_moe_smoke_routed_fp4_l1(mega_moe_group, hidden):
         y.fill_(float("nan"))
         graph.replay()
         torch.testing.assert_close(result.clone(), run(case.capacity)[:tokens], rtol=0, atol=0)
+
+        if world == 16:
+            # Each expert receives 256 rows on average. Reuse one captured
+            # graph and change only the routes, including the source ranks.
+            active = 2 * tokens
+            weights[:active].fill_(1. / topk)
+            spread = torch.arange(active * topk, device=x.device).view(active, topk) % case.experts
+            local = spread % groups + owner * groups
+            random = torch.rand(active, case.experts, device=x.device, generator=rng).topk(topk, dim=1).indices
+            light = spread.clone()
+            light[active // 4:] = -1
+            partial = spread.clone()
+            partial[active * 3 // 4:] = -1
+            hot = spread[:1].expand_as(spread)
+            masked = torch.full_like(spread, -1)
+            ids[:active].copy_(spread)
+            _compile_kernels(lambda: run(active))
+            second_graph, output = _capture_pipeline(lambda: run(active))
+            # The choice word is the first field after the aligned retire
+            # counters in MegaMoESignals. Read it before running the reference.
+            choice = buf.buffer[32:36].view(torch.int32)
+            try:
+                for routes, expected in ((spread, 0), (local, 0), (random, 1), (partial, 0),
+                                         (light, 1), (hot, 0), (masked, 3), (random, 1)):
+                    ids[:active].copy_(routes)
+                    y.fill_(float("nan"))
+                    second_graph.replay()
+                    actual = output.clone()
+                    selected = choice.item()
+                    reference = run(case.capacity)[:active]
+                    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+                    assert selected == expected
+                    if expected == 3:
+                        assert not actual.count_nonzero().item()
+            finally:
+                del second_graph
     finally:
         torch.cuda.synchronize()
         del graph

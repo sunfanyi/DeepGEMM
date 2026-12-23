@@ -556,15 +556,22 @@ deep_gemm.mega_moe_pre_dispatch(
 deep_gemm.fp4_fp4_mega_moe(output, l1_weights, l2_weights, buffer)
 ```
 
-On M890, a W4A4 SiTU first projection with fast math and a bounded linear
-branch can capture two row tiles when the estimated expert load is near
-the 128-row boundary. The host checks the existing wide configuration,
-alignment, occupancy budget and expected padding before enabling selection.
-For these calls, one CTA reads the current dispatch count bank on each replay.
-It compares the largest padded owner workloads across ranks and selects
-128 rows only when that reduces padding-inclusive work by more than 10%.
-The inactive grid returns before updating shared state. Extra launch and
-count-read costs remain even when concentrated routing selects 256 rows.
+A W4A4 SiTU first projection with fast math and a bounded linear branch
+can capture both 128-row and 256-row tiles. The host checks geometry,
+alignment, occupancy and expected padding. It considers the first 128-row
+boundary on all supported groups. When the standalone selector would need
+more than one pass over ranks and one warp can poll all arrivals, it also
+considers the 256-row boundary.
+
+For these larger groups the last dispatch block publishes its counts and
+then selects the grid on each replay. Sender hints can recognize balanced
+or masked routes without rereading remote counters. An approximate balance
+hint only affects tile choice. Skipping empty work requires an exact zero
+count from every sender and retains the scatter rendezvous and reduction.
+For other routes the selector compares the busiest owners, accounting for
+clipped wide-tile rows and paired short tails near the second boundary.
+Both grids remain in the graph. The inactive grid returns before touching
+the work queue. Other group sizes retain the standalone selector.
 
 The compact grid uses a four-stage pipeline. When one copy stripe covers K,
 a final 1–32 rows can reuse the preceding 128 rows' weight panel and scales.

@@ -209,7 +209,7 @@ static MegaMoEL1Config get_l1_config(
     return {config, select_l1_copy_blocks(expected_m, n, k, num_experts_per_rank, config, k_tiles_per_flag), k_tiles_per_flag};
 }
 
-// Only consider a second L1 grid near the first wide-tile boundary.
+// Consider a second L1 grid near either of the first two compact-panel boundaries.
 // The estimate prunes shapes at launch. Device counts decide on each replay.
 static std::optional<MegaMoEL1Config> compact_fp4_l1(
     const MegaMoEL1Config& wide, int expected_m, int n, int k, int groups, int ranks, int topk) {
@@ -222,14 +222,17 @@ static std::optional<MegaMoEL1Config> compact_fp4_l1(
     // expected_expert_rows includes a guard row. Under uniform top-k routing,
     // estimate how often the compact block would need another ticket.
     const int mean = expected_m - 1;
-    if (mean < bm || mean >= 2 * bm) return std::nullopt;
+    if (mean < bm || mean >= 3 * bm) return std::nullopt;
+    if (mean >= 2 * bm && !Rows::select_in_dispatch(ranks)) return std::nullopt;
     const double variance = mean * (1.0 - double(topk) / (groups * ranks));
     if (variance <= 0) return std::nullopt;
     const double sigma = std::sqrt(2.0 * variance);
     double tiles = 1;
     for (int edge = bm; edge < 4 * bm; edge += bm)
         tiles += 0.5 * std::erfc((edge + 0.5 - mean) / sigma);
-    if (tiles >= 1.8) return std::nullopt;
+    const double wide_tiles = mean < 2 * bm ? 1.0 :
+        1.0 + 0.5 * std::erfc((2 * bm + 0.5 - mean) / sigma);
+    if (tiles >= 1.8 * wide_tiles) return std::nullopt;
 
     const int stripe = aligned_copy_ktpf(k, bk);
     int bytes = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(

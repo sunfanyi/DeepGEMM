@@ -304,12 +304,15 @@ static void launch_linear1(
                     // Compact panels transpose the fused activation in shared memory.
                     // The ordinary wide panel retains register quantization.
                     narrow.register_quant = false;
-                    using Selection = Fp4L1SelectionRuntime;
-                    Selection::Args select{Ranks, {dim3(1), dim3(256), 0}, signals, scheduler.sym_buffer,
-                        buffer.staging_counts[0].data<uint32_t>(signals),
-                        buffer.staging_counts[1].data<uint32_t>(signals), static_cast<uint32_t>(num_experts_per_rank)};
-                    const auto selector = compiler->build("mega_moe_fp4_select_l1", Selection::generate(select));
-                    Selection::launch(selector, select);
+                    // Dispatch already computed the choice for larger groups.
+                    if constexpr (!sched::Fp4L1Rows::select_in_dispatch(Ranks)) {
+                        using Selection = Fp4L1SelectionRuntime;
+                        Selection::Args select{Ranks, {dim3(1), dim3(sched::Fp4L1Rows::kSelectorThreads), 0}, signals, scheduler.sym_buffer,
+                            buffer.staging_counts[0].data<uint32_t>(signals),
+                            buffer.staging_counts[1].data<uint32_t>(signals), static_cast<uint32_t>(num_experts_per_rank)};
+                        const auto selector = compiler->build("mega_moe_fp4_select_l1", Selection::generate(select));
+                        Selection::launch(selector, select);
+                    }
                     launch_gemm<Runtime>(narrow, expected_m);
                     args.grid = sched::Fp4L1Grid::Wide;
                 }
