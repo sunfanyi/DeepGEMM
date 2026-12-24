@@ -1186,6 +1186,24 @@ def test_mega_moe_smoke_fp4_dispatch_scatter(mega_moe_group, capfd):
         assert any(hits), "no replay exercised wide scatter with tile index reuse"
 
 
+def test_mega_moe_smoke_fp4_scatter_pipeline(mega_moe_group, capfd):
+    """Exercise full panels, a tail and changed remote routes on the same ring."""
+    world = dist.get_world_size()
+    # The wide tile requires packed K above 768. Generate enough traffic
+    # to recycle the ring even with one persistent block per compute unit.
+    case = MegaMoECase("scatter_pipeline", 2048, 2048, 16 * world, 4, 2048,
+                       tokens=(2048,), routing="random", worlds=(2, 4, 8, 16))
+    case.require_world()
+    capfd.readouterr()
+    with patch.dict(os.environ, show_log="1"):
+        _run_mega_moe(case, mega_moe_group, reference_tokens=16, edge_cases=True, verbose=False)
+    log = capfd.readouterr().out
+    # The warp pipeline splits the original wide tile into two M panels.
+    # Ordinary scatter uses a different K tile or stage count.
+    assert re.search(r"\[sm89_fp4_fp4_mega_moe_l2\][^\n]*\n"
+                     r"tile:\[128,256,128\] warp:\[64,64\] stages:3 ", log), log
+
+
 @pytest.mark.parametrize("hidden", [3072, 4608], ids=["one_stripe", "multiple_stripes"])
 def test_mega_moe_smoke_routed_fp4_l1(mega_moe_group, hidden):
     """Replay compact, paired, wide and empty routes against the ordinary full pipeline."""

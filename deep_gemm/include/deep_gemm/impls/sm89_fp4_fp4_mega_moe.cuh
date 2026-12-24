@@ -409,6 +409,16 @@ struct MegaMoEMxfp4Kernel {
             }
             auto& shared = *reinterpret_cast<SharedStorage*>(smem_buf);
             auto* epilogue_smem = reinterpret_cast<char*>(&shared.epilogue);
+            ElementD* extra_slot = nullptr;
+            if constexpr (WarpPipeline) {
+                // Both roles must address the same slot even if they take
+                // different paths through the persistent tile loop.
+                constexpr int bytes = Epilogue::kSlotElements * sizeof(ElementD);
+                static_assert(SharedStorageSize + bytes <= 256 * 1024,
+                              "scatter pipeline exceeds the shared memory budget");
+                __shared__ __align__(128) unsigned char slot[bytes];
+                extra_slot = reinterpret_cast<ElementD*>(slot);
+            }
             const int n = kIsLinear1 ? get<1>(mainloop.problem_shape) : N;
             const int k = kIsLinear1 ? get<2>(mainloop.problem_shape) : K;
             Scheduler scheduler{scheduler_params};
@@ -438,6 +448,7 @@ struct MegaMoEMxfp4Kernel {
                         __ppu_barrier_arrive(Epilogue::kFreeBarrier + slot, scatter_pipeline::kCtaThreads, 0);
 
                     Epilogue consumer{epilogue_params, shared.epilogue};
+                    consumer.extra_slot = extra_slot;
                     while (next_scatter(scheduler, m_block, n_block)) {
                         auto shape = ProblemShape{scheduler.curr_problem_m(), n, k, 1};
                         consumer.consume(shape, TileShape{}, make_coord(m_block, n_block, _, 0),
@@ -447,6 +458,7 @@ struct MegaMoEMxfp4Kernel {
                 }
             } else if constexpr (kContinue) {
                 Epilogue producer{epilogue_params, shared.epilogue};
+                producer.extra_slot = extra_slot;
                 produce_with_prefetch(scheduler, mainloop, smem_buf, producer, epilogue_smem, sequence);
                 CUTLASS_PRAGMA_UNROLL
                 for (int slot = 0; slot < Epilogue::kPipelineSlots; ++slot)
@@ -510,6 +522,7 @@ struct MegaMoEMxfp4Kernel {
                     if constexpr (kIsLinear1) {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
                     } else if constexpr (WarpPipeline) {
+                        epilogue.extra_slot = extra_slot;
                         epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,
