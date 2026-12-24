@@ -56,7 +56,12 @@ public:
     using ElementCompute = typename ThreadEpilogueOp::ElementCompute;
     static constexpr int kWorldSize_ = kWorldSize;
     static constexpr bool kWarpPipeline = kWarpPipeline_;
-    static constexpr int kPipelineSlots = 3;
+    // The launch reserves three dynamic slots. Keep that layout intact
+    // and place the last slot in static shared memory for the warp pipeline.
+    static constexpr int kDynamicSlots = 3;
+    static constexpr int kPipelineSlots = kDynamicSlots + 1;
+    static constexpr int kSlotElements = cute::cosize_v<SmemLayout>;
+    ElementD* extra_slot = nullptr;
     static constexpr int kReadyBarrier = 4;
     static constexpr int kFreeBarrier = kReadyBarrier + kPipelineSlots;
     using SharedElement = std::conditional_t<kWarpPipeline, ElementD, ElementAccumulator>;
@@ -66,7 +71,7 @@ public:
 
     struct SharedStorage {
         cute::array_aligned<SharedElement,
-                            (kWarpPipeline ? kPipelineSlots : 2) * cute::cosize_v<SmemLayout>> accumulator;
+                            (kWarpPipeline ? kDynamicSlots : 2) * kSlotElements> accumulator;
     };
 
     struct Arguments {
@@ -75,6 +80,11 @@ public:
         int32_t const* masked_m = nullptr;
         uint32_t token_capacity = 0;
     };
+
+    CUTLASS_DEVICE ElementD* slot_base(SharedStorage& storage, int stage) const {
+        static_assert(kWarpPipeline);
+        return stage < kDynamicSlots ? storage.accumulator.data() + stage * kSlotElements : extra_slot;
+    }
 
     using Params = Arguments;
 
@@ -196,7 +206,6 @@ public:
         using namespace cute;
 
         SharedStorage& storage = *reinterpret_cast<SharedStorage*>(smem);
-        constexpr int kSmemStageElements = cute::cosize_v<SmemLayout>;
         Tensor shared_accumulator = make_tensor(
             make_smem_ptr(storage.accumulator.data()), SmemLayout{});
 
@@ -225,8 +234,7 @@ public:
                 const int smem_stage = sequence % kPipelineSlots;
                 __ppu_barrier_sync(kFreeBarrier + smem_stage, scatter_pipeline::kCtaThreads);
                 Tensor shared_accumulator_stage = make_tensor(
-                    make_smem_ptr(storage.accumulator.data() +
-                                  smem_stage * kSmemStageElements),
+                    make_smem_ptr(slot_base(storage, smem_stage)),
                     SmemLayout{});
                 Tensor shared_r2s =
                     thread_r2s.partition_D(shared_accumulator_stage);
@@ -280,8 +288,7 @@ public:
                 const int smem_stage = sequence % kPipelineSlots;
                 __ppu_barrier_sync(kReadyBarrier + smem_stage, scatter_pipeline::kCtaThreads);
                 Tensor shared_accumulator_stage = make_tensor(
-                    make_smem_ptr(storage.accumulator.data() +
-                        smem_stage * cosize_v<SmemLayout>), SmemLayout{});
+                    make_smem_ptr(slot_base(storage, smem_stage)), SmemLayout{});
                 const uint32_t n_base = n_coord * get<1>(block_shape_mnk) + step_n * kSmemN;
                 scatter_subtile<scatter_pipeline::kScatterThreads>(shared_accumulator_stage, N, thread_idx,
                     offset_m + subtile_m_begin, subtile_m_begin, valid_rows, n_base, scatter_buffer);
