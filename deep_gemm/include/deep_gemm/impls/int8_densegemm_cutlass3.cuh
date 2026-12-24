@@ -295,11 +295,13 @@ struct CollectiveMma<
   }
   /// Perform a collective-scoped matrix multiply-accumulate
   template <
+    bool Overlap,
     class... Ts,
     class FrgTensorD,
     class FrgTensorC,
     class KTileIterator,
-    class ResidueMNK
+    class ResidueMNK,
+    class NextTile
   >
   CUTLASS_DEVICE void
   operator() (
@@ -309,7 +311,7 @@ struct CollectiveMma<
       KTileIterator k_tile_iter, int k_tile_count,
       ResidueMNK residue_mnk,
       int thread_idx,
-      char *smem_buf) {
+      char *smem_buf, bool preloaded, NextTile const& next_tile) {
     using namespace cute;
 
     static_assert(is_rmem<FrgTensorD>::value, "D tensor must be rmem resident.");
@@ -383,17 +385,21 @@ struct CollectiveMma<
     }
     bool scaleCopySendDone = false;
 
-    // Start async loads for all pipes but the last
+    constexpr int Lookahead = Overlap ? DispatchPolicy::Stages : 0;
+    // A prefetched tile already owns the prologue fences. Advance the
+    // iterator by the same number of stages in either case.
     CUTLASS_PRAGMA_UNROLL
     for (int k_pipe = 0; k_pipe < DispatchPolicy::Stages; ++k_pipe) {
-      if (k_tile_count > 0) {
-        copy_aiu<SplitAIU>(
-          gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
-          gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
-          warp_idx
-        );
+      if (!preloaded) {
+        if (k_tile_count > 0) {
+          copy_aiu<SplitAIU>(
+            gmem_tiled_copy_A, tAgA(_,_,_,*k_tile_iter), tAsA(_,_,_,k_pipe),
+            gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,k_pipe),
+            warp_idx
+          );
+        }
+        cp_async_fence();
       }
-      cp_async_fence();
       --k_tile_count;
       ++k_tile_iter;
     }
@@ -581,6 +587,27 @@ CUTLASS_PRAGMA_UNROLL
     copy(smem_tiled_copy_ScaleA, tCsSA_p(_,_,Int<0>{}), tCrSA_copy_view(_,_,Int<0>{}));
     copy(smem_tiled_copy_ScaleB, tCsSB_p(_,Int<0>{},_), tCrSB_copy_view(_,Int<0>{},_));
 
+    if constexpr (Lookahead > 0) {
+      __syncthreads();
+      auto next = next_tile();
+      if (get<0>(next)) {
+        auto successor = get<1>(next);
+        Tensor a = get<0>(successor);
+        Tensor b = get<1>(successor);
+        Tensor ta = gmem_thr_copy_A.partition_S(a);
+        Tensor tb = gmem_thr_copy_B.partition_S(b);
+        CUTLASS_PRAGMA_UNROLL
+        for (int k = 0; k < Lookahead; ++k) {
+          if (k < size<2>(a)) {
+            copy_aiu<SplitAIU>(
+              gmem_tiled_copy_A, ta(_,_,_,k), tAsA(_,_,_,k),
+              gmem_tiled_copy_B, tb(_,_,_,k), tBsB(_,_,_,k),
+              warp_idx);
+          }
+          cp_async_fence();
+        }
+      }
+    }
     // dequantize
     CUTLASS_PRAGMA_UNROLL
     for (int n = 0; n < cute::size<2>(accum); ++n) {
@@ -593,7 +620,7 @@ CUTLASS_PRAGMA_UNROLL
       }
     }
 
-    __syncthreads();
+    if constexpr (Lookahead == 0) __syncthreads();
     // if(thread0()) {
     //   printf("    mainloop with a8w8, mma_acc[0] = %.4f, tCrSA[0] = %.8f, accum[0] = %.8f\n",
     //     (float)mma_acc[0], tCrSA(0,0,0), accum[0]);
@@ -775,7 +802,16 @@ public:
 
     uint32_t m_block_idx, n_block_idx;
     constexpr uint32_t L = 1;
-    while (deep_scheduler.fetch_next_work(m_block_idx, n_block_idx)) {
+    // Scale vectors alias a finished A/B stage. Launch successor loads
+    // only after all lanes have captured the scales and only if no
+    // split-K reduction or shared epilogue can reuse these stages.
+    constexpr bool Overlap =
+      WarpOnK == 1 && cute::is_same_v<ElementA, cutlass::float_e4m3_t> &&
+      cute::is_same_v<ElementB, cutlass::float_e4m3_t> &&
+      std::is_empty_v<typename CollectiveEpilogue::SharedStorage>;
+    bool preloaded = false;
+    bool work = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
+    while (work) {
 
       auto m_coord = m_block_idx;
       auto n_coord = n_block_idx;
@@ -814,16 +850,26 @@ public:
       auto k_tile_iter  = cute::make_coord_iterator(shape<2>(gA));
       int  k_tile_count = size<2>(gA);
 
+      auto next_tile = [&]() __attribute__((always_inline)) {
+        work = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
+        if (work) {
+          auto pos = make_coord(m_block_idx, n_block_idx, _, l_coord);
+          return make_tuple(true, collective_mma.load_init(
+              problem_shape_MNKL, pos, params.mainloop, M, offset_m, offset_b, ptr_A, ptr_B));
+        }
+        return make_tuple(false, load_inputs);
+      };
       // Perform the collective scoped MMA
-      collective_mma(
+      collective_mma.template operator()<Overlap>(
         accumulators,
         load_inputs,
         accumulators,
         k_tile_iter, k_tile_count,
         residue_mnk,
         thread_idx,
-        smem_buf
+        smem_buf, preloaded, next_tile
       );
+      if constexpr (Overlap) preloaded = work;
 
       int warp_idx = canonical_warp_idx_sync();
       constexpr int WarpsPerK = WarpOnM * WarpOnN;
@@ -860,6 +906,8 @@ public:
           (char*)&shared_storage.tensors.epilogue
         );
       }
+      if constexpr (!Overlap)
+        work = deep_scheduler.fetch_next_work(m_block_idx, n_block_idx);
     } // Scheduler work fetch loop
   }
 };
