@@ -7,8 +7,9 @@ before a new copy may overwrite those stages.
 
 The dense scheduler advances once per tile. The first tile fills the
 pipeline normally. Each subsequent tile inherits committed copy groups
-and advances its K iterator over them. The last tile issues no successor
-loads. The same stage count controls both ends of this handoff.
+and advances its K iterator over them. One warp issues both successor
+operands. The initial fill and steady K loop retain their copy policy.
+The last tile issues no successor loads. The same stage count controls both ends of this handoff.
 
 This applies to E4M3 operands with one warp group along K and an empty
 epilogue storage type. Other configurations keep the ordinary prologue.

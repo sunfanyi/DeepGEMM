@@ -599,7 +599,9 @@ CUTLASS_PRAGMA_UNROLL
         CUTLASS_PRAGMA_UNROLL
         for (int k = 0; k < Lookahead; ++k) {
           if (k < size<2>(a)) {
-            copy_aiu<SplitAIU>(
+            // One warp issues both successor operands while the remaining
+            // warps can continue scaling the current accumulators.
+            copy_aiu<false>(
               gmem_tiled_copy_A, ta(_,_,_,k), tAsA(_,_,_,k),
               gmem_tiled_copy_B, tb(_,_,_,k), tBsB(_,_,_,k),
               warp_idx);
