@@ -1068,13 +1068,16 @@ def _replay_fp4_dispatch_scatter(case, group, tokens, l1, l2, rng, capfd):
     rank, world = dist.get_rank(), dist.get_world_size()
     source = torch.randn(tokens, case.hidden, dtype=torch.bfloat16, device="cuda", generator=rng) * .5
     balanced = _make_routes(case, tokens, rng)
-    weights = torch.rand(tokens, case.topk, device="cuda", generator=rng).softmax(-1)
+    source_weights = torch.rand(tokens, case.topk, device="cuda", generator=rng).softmax(-1)
+    weights = source_weights.clone()
     x, ids, y = source.clone(), balanced.clone(), torch.empty_like(source)
     hot = torch.arange(case.topk, device="cuda")
     remote = hot + ((rank + 1) % world) * (case.experts // world)
     # Force both banks to carry different data for the same remote experts,
     # then move all work to rank zero, drain all routes and restore traffic.
-    routes = (remote, remote, remote, hot, torch.full_like(hot, -1), balanced)
+    partial = balanced.clone()
+    partial[:, 1::2] = -1
+    routes = (remote, remote, remote, hot, partial, torch.full_like(hot, -1), balanced)
 
     def run(buffer):
         _pre_dispatch(x, ids, weights, buffer)
@@ -1094,6 +1097,7 @@ def _replay_fp4_dispatch_scatter(case, group, tokens, l1, l2, rng, capfd):
         for step, route in enumerate(routes):
             # A power-of-two rescale can leave every packed FP4 byte intact.
             x.copy_(source.roll(step, dims=1))
+            weights.copy_(source_weights.roll(step, dims=1))
             ids.copy_(route)
             y.fill_(float("nan"))
             forward()
@@ -1154,13 +1158,19 @@ def _check_fp4_dispatch_scatter(case, tokens, actual, expected, log, base_log):
     return indexed and scatter[1] == "256"
 
 
-def test_mega_moe_smoke_fp4_dispatch_scatter(mega_moe_group, capfd):
+@pytest.mark.parametrize("experts,topk", [(256, 8), (128, 4)])
+def test_mega_moe_smoke_fp4_dispatch_scatter(mega_moe_group, capfd, experts, topk):
     """Run with 2, 8 or 16 ranks and compare full BF16 outputs to the fallback."""
-    case = replace(next(c for c in CASES if c.name == "smoke_remote_copy"), worlds=(2, 8, 16))
+    base = next(c for c in CASES if c.name == "smoke_remote_copy")
+    case = replace(base, experts=experts, topk=topk, worlds=(2, 8, 16) if topk == base.topk else (8,))
     case.require_world()
     rank, world = dist.get_rank(), dist.get_world_size()
     groups = case.experts // world
-    if world == 2:
+    if topk != base.topk:
+        # Exercise an odd row count with a different routing fan-out.
+        case = replace(case, capacity=1024)
+        counts = ((133,),)
+    elif world == 2:
         # Vary the FFN width while keeping the packed input size fixed.
         case = replace(case, intermediate=768)
         # A rank with zero source rows must still serve incoming experts.
@@ -1170,7 +1180,9 @@ def test_mega_moe_smoke_fp4_dispatch_scatter(mega_moe_group, capfd):
         # Mix both schedulers in one replay and share capacity across shapes.
         wide_rows = 256 * groups // case.topk
         case = replace(case, capacity=wide_rows)
-        counts = ((64,), (96,), (192,), (384,), (96, 192, 384, wide_rows))
+        # An odd row count also exercises the last partial reduction group.
+        counts = ((32,), (64,), (96,), (128,), (192,), (193,), (256,), (384,),
+                  (96, 192, 384, wide_rows), (0, 64, 128, 256))
     rng = torch.Generator(device="cuda").manual_seed(617 + rank)
     w1 = _make_weights(groups, 2 * case.intermediate, case.hidden, .5, rng)
     w2 = _make_weights(groups, case.hidden, case.intermediate, .125, rng)
@@ -1184,6 +1196,12 @@ def test_mega_moe_smoke_fp4_dispatch_scatter(mega_moe_group, capfd):
     hits = [_check_fp4_dispatch_scatter(case, *run) for run in runs]
     if world != 2:
         assert any(hits), "no replay exercised wide scatter with tile index reuse"
+        if groups * (case.hidden // 256) >= 2 * deep_gemm.get_num_sms():
+            assert any(re.search(r"indexed:1 bm:\d+ pipeline:1", run[3]) for run in runs)
+            assert all("pipeline:1" not in run[4] for run in runs)
+            for tokens, _, _, log, _ in runs:
+                if tokens * case.topk < 16 * groups:
+                    assert "pipeline:1" not in log, log
 
 
 def test_mega_moe_smoke_fixed_fp4_l1(mega_moe_group, capfd):

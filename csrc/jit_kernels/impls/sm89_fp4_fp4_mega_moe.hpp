@@ -233,8 +233,8 @@ static void launch_gemm(typename Runtime::Args& args, int expected_m) {
         if constexpr (Runtime::kIsLinear1)
             printf("[mega_moe_copy] ctas:%d bm:%d\n", info.copy_blocks, info.block_m);
         else
-            printf("[mega_moe_scatter] bn:%d indexed:%d bm:%d\n",
-                   info.block_n, int(args.indexed_scatter), info.block_m);
+            printf("[mega_moe_scatter] bn:%d indexed:%d bm:%d pipeline:%d\n",
+                   info.block_n, int(args.indexed_scatter), info.block_m, int(info.warp_pipeline));
         fflush(stdout);
     }
 }
@@ -360,8 +360,9 @@ static auto make_linear2_args(
     layout::MegaMoESignals* signals, int num_max_tokens_per_rank, int num_topk, MegaMoEL2Config config) {
     using Runtime = GemmRuntime<MegaMoEPhaseKind::Linear2, Ranks>;
     const int n = l2_weights.size(1), k = l2_weights.size(2);
-    const bool warp_pipeline = config.block_m == 256 && config.block_n == 256;
-    if (warp_pipeline) {
+    const bool wide_pipeline = config.block_m == 256 && config.block_n == 256;
+    const bool warp_pipeline = wide_pipeline || config.indexed_pipeline;
+    if (wide_pipeline) {
         config.block_m = 128;
         config.smem_size = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
             config.num_stages, config.block_m, config.block_n, config.warp_m,

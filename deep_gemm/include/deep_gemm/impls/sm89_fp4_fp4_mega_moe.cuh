@@ -40,8 +40,9 @@ struct MegaMoEMxfp4Kernel {
     static_assert(Stage == MegaMoEPhaseKind::Linear1 || Stage == MegaMoEPhaseKind::Linear2,
                   "unsupported MegaMoE stage");
     static constexpr bool kIsLinear1 = Stage == MegaMoEPhaseKind::Linear1;
-    static_assert(!WarpPipeline || (!kIsLinear1 && BM == 128 && BN == 256 &&
-                  BK == 128 && WM == 64 && WN == 64 && Stages == 3 && N % BN == 0),
+    static_assert(!WarpPipeline || (!kIsLinear1 && BN == 256 && WN == 64 &&
+                  Stages == 3 && N % BN == 0 && BM == 2 * WM &&
+                  (IndexedScatter ? BK == 64 && !AdaptiveRows : BK == 128 && BM == 128)),
                   "unsupported scatter warp pipeline geometry");
     using WarpOnM = Int<BM / WM>;
     using WarpOnN = Int<BN / WN>;
@@ -96,9 +97,9 @@ struct MegaMoEMxfp4Kernel {
         StrideCD, StrideCD, Layout<Shape<Int<(BM / WM) * 16>, Int<BN>>, cute::Stride<Int<BN>, _1>>,
         Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>, float, ElementD,
         cutlass::epilogue::thread::LinearCombination<ElementD, 16, float, float>,
-        Ranks, WideScatterOffset, WarpPipeline>;
+        Ranks, WideScatterOffset, WarpPipeline, 0, WarpPipeline && IndexedScatter ? 2 : 3>;
     using Epilogue = std::conditional_t<kIsLinear1, ActivationEpilogue, ScatterEpilogue>;
-    static_assert(!IndexedScatter || (!kIsLinear1 && !WarpPipeline && !HasReplicas));
+    static_assert(!IndexedScatter || (!kIsLinear1 && !HasReplicas));
     using Scheduler = sched::SM89MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
         Ranks, CopyBlocks, KTilesPerFlag, SourceCapacity, TopK, 2, IndexedScatter>;
@@ -123,6 +124,7 @@ struct MegaMoEMxfp4Kernel {
         using MainloopArguments = typename Mainloop::ArgumentsBase;
         using EpilogueParams = typename Epilogue::Params;
         using SchedulerParams = typename Scheduler::Params;
+        static constexpr bool kIndexedPipeline = WarpPipeline && IndexedScatter;
         static constexpr uint32_t MaxThreadsPerBlock =
             WarpPipeline ? scatter_pipeline::kCtaThreads : CUTE_STATIC_V(size(Mma{}));
         static constexpr uint32_t MinBlocksPerMultiprocessor = kCompact ? 2 : 1;
@@ -563,12 +565,12 @@ template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
           int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned>
 __device__ __forceinline__ void mega_moe_reduce(
         const layout::SymBuffer<Ranks>& scatter_buffer, uint32_t token_capacity,
-        const MegaMoEReduceParams& reduce, uint64_t writer_mask) {
+        const MegaMoEReduceParams& reduce, uint64_t writer_mask, const int2* first_routes = nullptr) {
     moe_reduce_dispatch<kOutputAligned, TopK, Hidden, Ranks, Kernel::MaxThreadsPerBlock,
                         kColumnSplits, kReduceGroupThreads>(
         scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>(),
         reduce.ids, reduce.weights, static_cast<__ppu_bfloat16*>(reduce.output),
-        static_cast<int>(token_capacity), Groups, reduce.tokens, writer_mask);
+        static_cast<int>(token_capacity), Groups, reduce.tokens, writer_mask, first_routes);
 }
 
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
@@ -592,10 +594,30 @@ void sm89_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, typen
         op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
     }
     if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
+        // Scatter has drained. Reuse its storage behind the writer mask for
+        // the first reduce iteration. Only local routing metadata is ready
+        // here. Peer data must wait for rank_barrier and its CTA sync.
+        const int2* first_routes = nullptr;
+        if constexpr (Kernel::kIndexedPipeline) {
+            constexpr int threads = Kernel::MaxThreadsPerBlock;
+            constexpr int groups = kReduceGroupThreads ? threads / kReduceGroupThreads : 1;
+            constexpr int count = groups * TopK;
+            static_assert(16 + count * sizeof(int2) <= Kernel::SharedStorageSize);
+            auto* routes = reinterpret_cast<int2*>(smem + 16);
+            for (int i = threadIdx.x; i < count; i += threads) {
+                const int token = (blockIdx.x * groups + i / TopK) / kColumnSplits;
+                if (token < reduce.tokens) {
+                    const int64_t offset = int64_t(token) * TopK + i % TopK;
+                    routes[i] = {static_cast<int>(__ldg(reduce.ids + offset)),
+                                 __float_as_int(__ldg(reduce.weights + offset))};
+                }
+            }
+            first_routes = routes;
+        }
         comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation,
                                         reinterpret_cast<uint32_t*>(smem));
         mega_moe_reduce<Kernel, Ranks, TopK, Hidden, Groups, kColumnSplits, kReduceGroupThreads, kOutputAligned>(
-            scatter_buffer, epilogue.token_capacity, reduce, *reinterpret_cast<const uint64_t*>(smem));
+            scatter_buffer, epilogue.token_capacity, reduce, *reinterpret_cast<const uint64_t*>(smem), first_routes);
     }
 }
 
