@@ -1,5 +1,6 @@
 #pragma once
 
+#include <deep_gemm/common/types.cuh>
 #include <deep_gemm/scheduler/mega_moe_fp4_tiles.cuh>
 #include <algorithm>
 #include <cmath>
@@ -61,6 +62,7 @@ struct MegaMoEL1Config : MegaMoEPhaseConfig {
 struct MegaMoEL2Config : MegaMoEPhaseConfig {
     bool indexed_scatter = false;
     bool reduce_whole_row = false;
+    bool indexed_pipeline = false;
 };
 
 struct MegaMoEConfig {
@@ -312,6 +314,45 @@ static MegaMoEL2Config get_l2_config(
     return {config};
 }
 
+// Overlap a short reduction with wide remote stores. Preserve the copy
+// scheduler's M tile so both warp groups can walk its index independently.
+static void tune_indexed_scatter_pipeline(MegaMoEL2Config& tile, int groups, int n, int k, int expected_m) {
+    constexpr int bn = 256, bk = 64, stages = 3;
+    const int bm = tile.block_m;
+    if (!tile.indexed_scatter || tile.block_n != bn || tile.warp_n != 64 ||
+        (bm != 32 && bm != 64 && bm != 128) || n % bn || k % bk)
+        return;
+
+    // Shorten the K stripe only if it creates a prefetch opportunity
+    // absent in the original prologue. Budget two complete waves of work.
+    if (k > tile.num_stages * tile.block_k || k <= stages * bk ||
+        int64_t(groups) * (n / bn) < 2 * tile.num_sms)
+        return;
+
+    // Discount the guard row in expected_expert_rows. Each scatter warp
+    // needs at least two rows to amortize handing off a panel. Leave one
+    // standard deviation of headroom for uniform routes (variance <= mean)
+    // to avoid launching another mostly empty panel on a low-occupancy grid.
+    constexpr int scatter_warps = scatter_pipeline::kScatterThreads / 32;
+    const int rows = expected_m - 1, room = bm - rows;
+    if (rows < 2 * scatter_warps || room <= 0 || room * room < rows)
+        return;
+
+    // Two M warps and four N warps produce a 32x256 BF16 panel. Limit
+    // shared storage to half a CU. Registers can further limit residency.
+    const int wm = bm / 2;
+    const int mainloop = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
+        stages, bm, bn, wm, tile.warp_n, bk, n, false, false));
+    const int bytes = mainloop + 2 * 32 * bn * int(sizeof(uint16_t));
+    if (bytes > deep_gemm_fp4_common::kPpuSmemCapacity / 2)
+        return;
+    tile.warp_m = wm;
+    tile.block_k = bk;
+    tile.num_stages = stages;
+    tile.smem_size = bytes;
+    tile.indexed_pipeline = true;
+}
+
 static MegaMoEConfig get_mega_moe_config(
     int num_ranks, int num_experts_per_rank, int num_max_tokens_per_rank,
     int hidden, int intermediate_hidden, int expected_m, int num_sms,
@@ -328,8 +369,7 @@ static MegaMoEConfig get_mega_moe_config(
     if (num_ranks <= 1 || replicas || split_sync || !has_full_mxfp4_grid())
         return config;
 
-    // The warp pipeline splits a wide M tile into two panels. Only the
-    // ordinary grid can consume the copy scheduler's exact block indices.
+    // The wide pipeline halves BM. The indexed pipeline preserves it.
     down.indexed_scatter = up.block_m == down.block_m && down.block_m != 256;
 
     // Estimate slots before JIT. Larger accumulator fragments reduce the
@@ -363,6 +403,8 @@ static MegaMoEConfig get_mega_moe_config(
         if (wide.smem_size <= smem / 2)
             down = wide;
     }
+    if (num_ranks > 2)
+        tune_indexed_scatter_pipeline(down, num_experts_per_rank, hidden, intermediate_hidden / 2, expected_m);
     return config;
 }
 

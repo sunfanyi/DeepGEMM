@@ -42,7 +42,8 @@ template <
     int kWorldSize = 2,
     bool kWideScatterOffset = false,
     bool kWarpPipeline_ = false,
-    int kScatterWaitKiB = 0>
+    int kScatterWaitKiB = 0,
+    int PipelineSlots = 3>
 class MegaMoEScatterEpilogue {
 public:
     using StrideC = StrideC_;
@@ -56,7 +57,7 @@ public:
     using ElementCompute = typename ThreadEpilogueOp::ElementCompute;
     static constexpr int kWorldSize_ = kWorldSize;
     static constexpr bool kWarpPipeline = kWarpPipeline_;
-    static constexpr int kPipelineSlots = 3;
+    static constexpr int kPipelineSlots = PipelineSlots;
     static constexpr int kReadyBarrier = 4;
     static constexpr int kFreeBarrier = kReadyBarrier + kPipelineSlots;
     using SharedElement = std::conditional_t<kWarpPipeline, ElementD, ElementAccumulator>;
@@ -505,7 +506,8 @@ __device__ __forceinline__ void moe_reduce_impl(
         const int64_t* __restrict__ topk_indices,
         const float* __restrict__ topk_weights,
         __ppu_bfloat16* __restrict__ output,
-        int max_m, int local_experts, int token, int column_part, uint64_t writer_mask, unsigned int reduce_thread) {
+        int max_m, int local_experts, int token, int column_part, uint64_t writer_mask,
+        unsigned int reduce_thread, const int2* routes) {
     static_assert(kThreads % 32 == 0);
     static_assert(kHidden % kColumnSplits == 0 && (kHidden / kColumnSplits) % 256 == 0,
                   "each column split must contain complete 256-element warp rows");
@@ -518,8 +520,13 @@ __device__ __forceinline__ void moe_reduce_impl(
     #pragma unroll
     for (int index = 0; index < kTopK; ++index) {
         const int64_t offset = static_cast<int64_t>(token) * kTopK + index;
-        expert_ids[index] = static_cast<int32_t>(__ldg(topk_indices + offset));
-        weights[index] = __ldg(topk_weights + offset);
+        if (routes) {
+            expert_ids[index] = routes[index].x;
+            weights[index] = __int_as_float(routes[index].y);
+        } else {
+            expert_ids[index] = static_cast<int32_t>(__ldg(topk_indices + offset));
+            weights[index] = __ldg(topk_weights + offset);
+        }
         slots[index] = index * static_cast<int64_t>(max_m) + token;
         all_valid &= expert_ids[index] >= 0;
     }
@@ -550,7 +557,8 @@ template <bool kOutputAligned, int kTopK, int kHidden, int kRanks, int kCtaThrea
           int kColumnSplits = 1, int kReduceGroupThreads = 0>
 __device__ __forceinline__ void moe_reduce_dispatch(
         const __ppu_bfloat16* input, const int64_t* ids, const float* weights,
-        __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask) {
+        __ppu_bfloat16* output, int token_capacity, int local_experts, int tokens, uint64_t writer_mask,
+        const int2* first_routes = nullptr) {
     constexpr int kReduceThreads = kReduceGroupThreads > 0 ? kReduceGroupThreads : kCtaThreads;
     static_assert(kReduceThreads % 32 == 0 && kCtaThreads % kReduceThreads == 0);
     constexpr int kTokenGroups = kCtaThreads / kReduceThreads;
@@ -564,11 +572,13 @@ __device__ __forceinline__ void moe_reduce_dispatch(
     if (kColumnSplits != 1 && reduce_thread * 8 >= kHidden / kColumnSplits)
         return;
     auto reduce = [&](auto paired, uint64_t wide_writers) {
+        const int2* routes = first_routes ? first_routes + token_group * kTopK : nullptr;
         for (int work = blockIdx.x * kTokenGroups + token_group;
              work < tokens * kColumnSplits; work += gridDim.x * kTokenGroups) {
             moe_reduce_impl<kOutputAligned, kTopK, kHidden, decltype(paired)::value, kReduceThreads, kColumnSplits>(
                 input, ids, weights, output, token_capacity, local_experts,
-                work / kColumnSplits, work % kColumnSplits, wide_writers, reduce_thread);
+                work / kColumnSplits, work % kColumnSplits, wide_writers, reduce_thread, routes);
+            routes = nullptr;
         }
     };
     // The barrier sets unused bits to one. Mask them out so all-BN128 groups get zero.
