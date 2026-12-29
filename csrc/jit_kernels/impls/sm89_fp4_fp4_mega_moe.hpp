@@ -95,6 +95,7 @@ public:
         const float* reduce_weights = nullptr;
         void* reduce_output = nullptr;
         int tokens = 0, topk = 0;
+        uint32_t fp8_offset = 0;
         bool split_sync = false;
         bool register_quant = false;
         bool compact_metadata = false;
@@ -160,9 +161,11 @@ public:
             reduce = mega::select_fp4_reduce_config(
                 a.tokens, info.n, static_cast<int>(a.launch_args.block_dim.x), info.num_sms,
                 info.warp_pipeline && use_adaptive_rows(a), a.reduce_whole_row);
-        const auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
+        auto kernel_args = kIsLinear1 ? std::string{"Kernel"} :
             fmt::format("Kernel, {}, {}, {}, {}, {}, {}, {}", Ranks, a.topk, info.n, info.num_groups,
                         reduce.column_splits, reduce.group_threads, is_bf16x8_aligned(a.reduce_output));
+        if (a.fp8_offset != 0)
+            kernel_args += ", true";
         return fmt::format(R"(
 #define DG_MEGAMOE_MIRROR_ROWS {}
 #define DG_MEGAMOE_COMPACT_METADATA {}
@@ -203,7 +206,7 @@ static void __instantiate_kernel() {{
             DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.mainloop, a.epilogue, a.scheduler,
                                                 a.signals, a.replica_weights));
         } else {
-            MegaMoEReduceParams reduce{a.reduce_ids, a.reduce_weights, a.reduce_output, a.tokens};
+            MegaMoEReduceParams reduce{a.reduce_ids, a.reduce_weights, a.reduce_output, a.tokens, a.fp8_offset};
             if (a.split_sync && std::string_view(a.kernel_name) == kReduceKernelName) {
                 DG_HGGC_UNIFIED_CHECK(launch_kernel(kernel, config, a.scatter_buffer, a.epilogue.token_capacity,
                                                     a.signals, reduce));
@@ -403,7 +406,7 @@ static auto make_linear2_args(
         .scatter_buffer = scatter_buffer, .replica_weights = replicas};
 }
 
-static void sm89_fp4_fp4_mega_moe(
+static bool sm89_fp4_fp4_mega_moe(
     const torch::Tensor& y,
     const torch::Tensor& l1_weights, const torch::Tensor& l2_weights,
     const torch::Tensor& l1_weights_sf, const torch::Tensor& l2_weights_sf,
@@ -414,7 +417,9 @@ static void sm89_fp4_fp4_mega_moe(
     int rank_idx, int num_max_tokens_per_rank,
     int num_experts_per_rank, int num_tokens, int num_topk, int hidden, int intermediate_hidden,
     float activation_clamp, int expected_m, GatedActivation activation,
-    float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math, bool mirror_rows) {
+    float situ_beta, float situ_linear_beta, float activation_alpha, bool fast_math, bool mirror_rows,
+    bool request_fp8) {
+    bool emitted_fp8 = false;
     const auto num_ranks = static_cast<int>(sym_buffer_ptrs.size());
     const bool split_sync = get_env<int>("DG_MEGAMOE_SPLIT_SYNC", 0) != 0;
     auto config = get_mega_moe_config(num_ranks, num_experts_per_rank, num_max_tokens_per_rank,
@@ -452,6 +457,27 @@ static void sm89_fp4_fp4_mega_moe(
         l2_args.split_sync = split_sync;
         l2_args.reduce_whole_row = l2_config.reduce_whole_row;
 
+        // Test the actual allocated scale plane, including any layout padding.
+        // Use a per-row warp only when both packed half-rows fit the scratch area.
+        const auto offset = mega_buffer.scatter_storage.offset - mega_buffer.local_sfa.offset;
+        const int64_t required = int64_t(num_max_tokens_per_rank) * (int64_t(hidden) + sizeof(float));
+        const int64_t teams = l2_args.launch_args.block_dim.x / 32;
+        // A two-warp team can reduce a BF16 row. Preserve that parallelism
+        // while all rows fit a single wave. Small indexed panels need the
+        // same floor as the wide scatter grid to amortize the final wait.
+        const auto& info = l2_args.launch_info;
+        const int64_t pairs = teams / 2;
+        const bool full_indexed = l2_config.indexed_scatter && info.block_m >= 128;
+        const int64_t min_rows = int64_t(info.num_sms) *
+            (full_indexed ? pairs : std::max<int64_t>(pairs, scatter_pipeline::kCtaThreads / 64));
+        if (request_fp8 && num_tokens > min_rows && !split_sync && Ranks <= 64 && num_topk <= 32 && hidden % 512 == 0 &&
+            offset > 0 && offset <= UINT32_MAX && mega_buffer.local_sfa.bytes >= required &&
+            mega_buffer.local_sfa.offset % alignof(float) == 0 &&
+            teams * hidden * sizeof(uint16_t) + 256 <= l2_args.launch_args.smem_size) {
+            l2_args.fp8_offset = static_cast<uint32_t>(offset);
+            emitted_fp8 = true;
+        }
+
         if (l2_config.indexed_scatter) {
             // The epilogue still uses the original per-expert row counts.
             l2_args.indexed_scatter = true;
@@ -468,6 +494,7 @@ static void sm89_fp4_fp4_mega_moe(
         }
         launch_gemm<Linear2Runtime>(l2_args, expected_m);
     });
+    return emitted_fp8;
 }
 
 }  // namespace deep_gemm::mega

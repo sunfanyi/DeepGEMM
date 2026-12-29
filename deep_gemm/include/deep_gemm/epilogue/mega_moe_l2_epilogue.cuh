@@ -5,6 +5,7 @@
 #endif
 
 #include <cstdint>
+#include <hggc_fp8.h>
 #include <type_traits>
 
 #include <cutlass/cutlass.h>
@@ -564,6 +565,152 @@ __device__ __forceinline__ void moe_reduce_impl(
     }
     moe_reduce_token<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
         input, output, slots, weights, wide_slots, token, column_part, reduce_thread);
+}
+
+template <bool kCheckInvalid, bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
+          int kThreads, int kColumnSplits = 1>
+__device__ __forceinline__ void moe_reduce_token_with_codes(
+        const __ppu_bfloat16* __restrict__ input,
+        __ppu_bfloat16* __restrict__ output,
+        const int64_t (&slots)[kTopK], const float (&weights)[kTopK],
+        const bool (&wide_slots)[kTopK], int token, int column_part, unsigned int reduce_thread, uint8_t* codes, float* scales) {
+    constexpr int kVector = sizeof(int4) / sizeof(__ppu_bfloat16);
+    constexpr int kStride = kThreads * kVector;
+    constexpr int kColumns = kHidden / kColumnSplits;
+    static_assert(kThreads == 32 && kColumnSplits == 1 && kHidden % kStride == 0);
+    extern __shared__ char smem[];
+    int4* saved = reinterpret_cast<int4*>(smem + 256) + threadIdx.x;
+    float amax = 0;
+    static_assert(kColumns % (kStride * 2) == 0);
+    #pragma clang loop unroll(disable)
+    for (int tile = 0; tile < kColumns; tile += kStride * 2) {
+        int4 rows[2][kTopK];
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int column = tile + part * kStride + reduce_thread * kVector;
+            // The fused GEMM grid has fewer resident warps. Overlap TopK
+            // reads before consuming them, preserving the original sum order.
+            #pragma unroll
+            for (int index = 0; index < kTopK; ++index) {
+                if constexpr (kCheckInvalid) {
+                    if (slots[index] < 0) continue;
+                }
+                rows[part][index] = moe_reduce_load<kPaired128>(
+                    input + slots[index] * kHidden + column, wide_slots[index]);
+            }
+        }
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            const int column = tile + part * kStride + reduce_thread * kVector;
+            float accumulator[kVector] = {0.0f};
+            #pragma unroll
+            for (int index = 0; index < kTopK; ++index) {
+                if constexpr (kCheckInvalid) {
+                    if (slots[index] < 0) continue;
+                }
+                const int4 packed = rows[part][index];
+                const auto* values = reinterpret_cast<const __ppu_bfloat16*>(&packed);
+                #pragma unroll
+                for (int lane = 0; lane < kVector; ++lane) {
+                    accumulator[lane] += __bfloat162float(values[lane]) * weights[index];
+                }
+            }
+            int4 packed_output;
+            auto* pairs = reinterpret_cast<__ppu_bfloat162*>(&packed_output);
+            #pragma unroll
+            for (int pair = 0; pair < kVector / 2; ++pair) {
+                pairs[pair] = __floats2bfloat162_rn(
+                    accumulator[2 * pair], accumulator[2 * pair + 1]);
+            }
+            saved[(column / kStride) * blockDim.x] = packed_output;
+            #pragma unroll
+            for (int i = 0; i < kVector; ++i)
+                amax = fmaxf(amax, fabsf(__bfloat162float(reinterpret_cast<const __ppu_bfloat16*>(&packed_output)[i])));
+            auto* dst = output + static_cast<int64_t>(token) * kHidden + column;
+            if constexpr (!kPaired128) {
+                tix::store_bf16x8<kOutputAligned>(dst, packed_output);
+            } else {
+                dst -= (threadIdx.x % 32) * 4;
+                #pragma unroll
+                for (int half = 0; half < 2; ++half) {
+                    if constexpr (kOutputAligned)
+                        *reinterpret_cast<int2*>(dst + half * 128) = reinterpret_cast<const int2*>(&packed_output)[half];
+                    else
+                        for (int i = 0; i < 4; ++i)
+                            dst[half * 128 + i] = reinterpret_cast<const __ppu_bfloat16*>(&packed_output)[half * 4 + i];
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int d = 16; d; d /= 2)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+    const float scale = fmaxf(__fdiv_rn(amax, 448.f), 1.f / (448.f * 512.f));
+    const float mul = amax > 0 ? fminf(__fdiv_rn(448.f, amax), 448.f * 512.f) : 448.f * 512.f;
+    if (reduce_thread == 0) scales[token] = scale;
+    #pragma unroll
+    for (int p = 0; p < kHidden / kStride; ++p) {
+        const auto* bf = reinterpret_cast<const __ppu_bfloat16*>(&saved[p * blockDim.x]);
+        uint2 q;
+        #pragma unroll
+        for (int i = 0; i < kVector; i += 2) {
+            const float2 x = make_float2(__bfloat162float(bf[i]) * mul, __bfloat162float(bf[i+1]) * mul);
+            reinterpret_cast<uint16_t*>(&q)[i/2] = __hg_cvt_float2_to_fp8x2(x, __HG_SATFINITE, __HG_E4M3);
+        }
+        auto* dst = codes + int64_t(token)*kHidden + p*kStride;
+        if constexpr (kPaired128) {
+            reinterpret_cast<uint32_t*>(dst)[reduce_thread] = q.x;
+            reinterpret_cast<uint32_t*>(dst + 128)[reduce_thread] = q.y;
+        } else reinterpret_cast<uint2*>(dst)[reduce_thread] = q;
+    }
+}
+
+// GEMM2 scatter completes peer synchronization before this weighted reduction.
+template <bool kOutputAligned, int kTopK, int kHidden, bool kPaired128,
+          int kThreads, int kColumnSplits = 1>
+__device__ __forceinline__ void moe_reduce_with_codes(
+        const __ppu_bfloat16* __restrict__ input,
+        const int64_t* __restrict__ topk_indices,
+        const float* __restrict__ topk_weights,
+        __ppu_bfloat16* __restrict__ output,
+        int max_m, int local_experts, int token, int column_part, uint64_t writer_mask, unsigned int reduce_thread, uint8_t* codes, float* scales) {
+    static_assert(kThreads % 32 == 0);
+    static_assert(kHidden % kColumnSplits == 0 && (kHidden / kColumnSplits) % 256 == 0,
+                  "each column split must contain complete 256-element warp rows");
+    int64_t slots[kTopK];
+    float weights[kTopK];
+    bool wide_slots[kTopK];
+    // Publication stores an in-range ID or -1 and a weight for every slot.
+    int32_t expert_ids[kTopK];
+    bool all_valid = true;
+    #pragma unroll
+    for (int index = 0; index < kTopK; ++index) {
+        const int64_t offset = static_cast<int64_t>(token) * kTopK + index;
+        expert_ids[index] = static_cast<int32_t>(__ldg(topk_indices + offset));
+        weights[index] = __ldg(topk_weights + offset);
+        slots[index] = index * static_cast<int64_t>(max_m) + token;
+        all_valid &= expert_ids[index] >= 0;
+    }
+    // Only mixed widths require a per-route lookup of the expert's rank.
+    #pragma unroll
+    for (int index = 0; index < kTopK; ++index) {
+        const int expert = expert_ids[index];
+        wide_slots[index] = !kPaired128 || (writer_mask && expert >= 0 &&
+            ((writer_mask >> (expert / local_experts)) & 1));
+    }
+    if (all_valid) {
+        moe_reduce_token_with_codes<false, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+            input, output, slots, weights, wide_slots, token, column_part, reduce_thread, codes, scales);
+        return;
+    }
+
+    // Skip invalid slots before loading scatter data, even when their weight is zero.
+    #pragma unroll
+    for (int index = 0; index < kTopK; ++index) {
+        if (expert_ids[index] < 0) slots[index] = -1;
+    }
+    moe_reduce_token_with_codes<true, kOutputAligned, kTopK, kHidden, kPaired128, kThreads, kColumnSplits>(
+        input, output, slots, weights, wide_slots, token, column_part, reduce_thread, codes, scales);
 }
 
 // Distribute token/column tasks across warp-aligned groups for every operand type.

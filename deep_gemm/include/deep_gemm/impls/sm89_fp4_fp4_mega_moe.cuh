@@ -670,7 +670,7 @@ __device__ __forceinline__ void mega_moe_reduce(
 }
 
 template <typename Kernel, int Ranks, int TopK, int Hidden, int Groups,
-          int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned>
+          int kColumnSplits, int kReduceGroupThreads, bool kOutputAligned, bool EmitFp8 = false>
 __global__ __launch_bounds__(Kernel::MaxThreadsPerBlock, Kernel::MinBlocksPerMultiprocessor)
 void sm89_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, typename Kernel::EpilogueParams epilogue,
                               typename Kernel::SchedulerParams scheduler, layout::MegaMoESignals* signals,
@@ -689,7 +689,54 @@ void sm89_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, typen
     } else {
         op(mainloop, epilogue, scheduler, signals, smem, replicas, generation, &scatter_buffer);
     }
-    if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
+    if constexpr (!DG_MEGAMOE_SPLIT_SYNC && EmitFp8) {
+        // The scale plane is dead after L1, until the next pre-dispatch.
+        constexpr int threads = 32;
+        constexpr int teams = Kernel::MaxThreadsPerBlock / threads;
+        static_assert(teams * Hidden * sizeof(__ppu_bfloat16) + 256 <= Kernel::SharedStorageSize);
+        const auto* data = scatter_buffer.template get_base_ptr<const __ppu_bfloat16*>();
+        auto* codes = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(data) - reduce.fp8_offset);
+        auto* scales = reinterpret_cast<float*>(codes + int64_t(epilogue.token_capacity) * Hidden);
+        static_assert(TopK<=32 && Ranks<=64);
+        __syncthreads();
+        const int lane = threadIdx.x % 32;
+        const int team = threadIdx.x / threads;
+        const int limit = reduce.tokens;
+        for (int token = blockIdx.x * teams + team; token < limit; token += gridDim.x * teams) {
+            const int id = lane < TopK ? int(__ldg(reduce.ids + int64_t(token) * TopK + lane)) : -1;
+            const int peer = id < 0 ? 0 : id / Groups;
+            uint32_t state = 1;
+            if (id >= 0) {
+                do {
+                    state = tix::ld_ready_flag_uncached(signals->scatter_arrivals + peer);
+                } while ((state >> 1) != generation);
+            }
+            // Each writer has already drained its scatter stores. The
+            // full warp joins before reading any of this token's slots.
+            const uint32_t wide = __ballot_sync(0xffffffffu, (state & 1u) != 0);
+            uint64_t writer_mask = UINT64_MAX;
+            if (wide != 0xffffffffu) {
+                writer_mask = 0;
+                #pragma unroll
+                for (int i = 0; i < TopK; ++i) {
+                    const int source = __shfl_sync(0xffffffffu, peer, i);
+                    const int valid = __shfl_sync(0xffffffffu, int(id >= 0), i);
+                    if (valid && ((wide >> i) & 1u)) writer_mask |= uint64_t(1) << source;
+                }
+            }
+            auto consume = [&](auto paired) {
+                moe_reduce_with_codes<kOutputAligned, TopK, Hidden, decltype(paired)::value, threads, 1>(
+                    data, reduce.ids, reduce.weights, static_cast<__ppu_bfloat16*>(reduce.output),
+                    int(epilogue.token_capacity), Groups, token, 0, writer_mask, threadIdx.x % threads, codes, scales);
+            };
+            if (writer_mask == UINT64_MAX) consume(std::false_type{});
+            else consume(std::true_type{});
+        }
+        // Every warp, including one with no valid tokens, participates.
+        __syncthreads();
+        comm::rank_barrier<Ranks, true>(signals->scatter_arrivals, generation,
+                                        reinterpret_cast<uint32_t*>(smem));
+    } else if constexpr (!DG_MEGAMOE_SPLIT_SYNC) {
         // Scatter has drained. Reuse its storage behind the writer mask for
         // the first reduce iteration. Only local routing metadata is ready
         // here. Peer data must wait for rank_barrier and its CTA sync.

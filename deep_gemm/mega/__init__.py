@@ -13,7 +13,11 @@ import torch.distributed as dist
 from .. import _C
 from ..utils.math import align, ceil_div
 
+# Query the loaded extension as well as the Python package during upgrades.
+SUPPORTS_FP4_REDUCE_FP8 = 'fp4_fp4_mega_moe_with_fp8' in vars(_C)
+
 __all__ = [
+    "SUPPORTS_FP4_REDUCE_FP8",
     "SymmBuffer", "get_symm_buffer_for_mega_moe", "transform_weights_for_mega_moe",
     "fp4_fp4_mega_moe", "mega_moe_pre_dispatch",
     "transform_weights_for_fp8_mega_moe", "transform_weights_for_w4a16_mega_moe",
@@ -308,8 +312,15 @@ def fp4_fp4_mega_moe(
     situ_beta: Optional[float] = 4.0,
     situ_linear_beta: Optional[float] = 25.0,
     activation_alpha: Optional[float] = None,
-) -> None:
+    return_fp8: bool = False,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
     """Consume published buffers through the complete C++ MegaMoE entry.
+
+    Always write BF16 output to y. With return_fp8=True, also return a pair
+    of E4M3 codes and FP32 per-row scales when the launched reduction supports
+    it. None means use y, including split synchronization or inadequate scratch.
+    Both views borrow the scale plane. Consume them on the same stream before
+    the next use of this buffer or any alias, including graph replay.
 
     y must be contiguous BF16 [num_tokens, hidden] on the buffer device.
     Unused output rows have invalid routes and produce zeros.
@@ -348,7 +359,8 @@ def fp4_fp4_mega_moe(
     if activation != 'situ':
         situ_beta = None if situ_beta == 4.0 else situ_beta
         situ_linear_beta = None if situ_linear_beta == 25.0 else situ_linear_beta
-    _C.fp4_fp4_mega_moe(
+    launch = _C.fp4_fp4_mega_moe_with_fp8 if return_fp8 else _C.fp4_fp4_mega_moe
+    emitted = launch(
         y, l1_weights, l2_weights, cumulative_local_expert_recv_stats, sym_buffer.buffer,
         sym_buffer.handle.buffer_ptrs, sym_buffer.group.rank(),
         sym_buffer.num_max_tokens_per_rank, sym_buffer.num_experts, sym_buffer.num_topk,
@@ -356,6 +368,14 @@ def fp4_fp4_mega_moe(
         situ_beta, situ_linear_beta, activation_alpha,
         l1_weights_replicas, l2_weights_replicas,
         sym_buffer.staging_config)
+    if not emitted:
+        return None
+    rows, width = y.shape
+    capacity = sym_buffer.num_max_tokens_per_rank
+    plane = sym_buffer.l1_acts_sf.view(torch.uint8)
+    offset = capacity * width
+    return (plane[:rows * width].view(torch.float8_e4m3fn).view(rows, width),
+            plane[offset:offset + 4 * rows].view(torch.float32).view(rows, 1))
 
 
 def int8_int8_mega_moe(

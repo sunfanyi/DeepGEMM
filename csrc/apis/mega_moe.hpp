@@ -316,7 +316,8 @@ static void mega_moe_pre_dispatch(
 }
 
 // Python owns one symmetric allocation; C++ slices it and submits computation.
-static void fp4_fp4_mega_moe(
+template <bool RequestFp8>
+static auto fp4_fp4_mega_moe(
     const torch::Tensor& y,
     const std::tuple<torch::Tensor, torch::Tensor>& l1_weights_tuple,
     const std::tuple<torch::Tensor, torch::Tensor>& l2_weights_tuple,
@@ -436,7 +437,7 @@ static void fp4_fp4_mega_moe(
     if (arch_major != 8 || arch_minor != 9)
         DG_HOST_UNREACHABLE("FP4 MegaMoE requires SM89 (M890)");
 
-    sm89_fp4_fp4_mega_moe(
+    const bool emitted_fp8 = sm89_fp4_fp4_mega_moe(
         y, l1_weights, l2_weights, l1_weights_sf_t, l2_weights_sf_t,
         l1_replicas, l2_replicas,
         cumulative_local_expert_recv_stats, sym_buffer.data_ptr<uint8_t>(), mega_buffer,
@@ -444,7 +445,9 @@ static void fp4_fp4_mega_moe(
         num_experts_per_rank_with_replicas, num_tokens, num_topk, hidden, intermediate_hidden,
         activation_clamp, em, activation_kind,
         situ_beta, situ_linear_beta, activation_alpha, fast_math,
-        mirror_fp4_rows(sym_buffer, num_ranks, num_max_tokens_per_rank, num_topk, hidden, mega_buffer.staging));
+        mirror_fp4_rows(sym_buffer, num_ranks, num_max_tokens_per_rank, num_topk, hidden, mega_buffer.staging),
+        RequestFp8);
+    if constexpr (RequestFp8) return emitted_fp8;
 }
 
 static void check_device() {
@@ -829,7 +832,8 @@ static void register_apis(pybind11::module_& m) {
         const auto b = get_mega_moe_layout(ranks, experts, capacity, topk, hidden, intermediate, {});
         return can_mirror_fp4_rows(ranks, capacity, topk, hidden, b.staging.tokens) && has_full_mxfp4_grid();
     });
-    m.def("fp4_fp4_mega_moe", &fp4_fp4_mega_moe);
+    m.def("fp4_fp4_mega_moe", &fp4_fp4_mega_moe<false>);
+    m.def("fp4_fp4_mega_moe_with_fp8", &fp4_fp4_mega_moe<true>);
     m.def("int8_int8_mega_moe", &int8_int8_mega_moe);
     m.def("mega_moe_pre_dispatch", &mega_moe_pre_dispatch);
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
