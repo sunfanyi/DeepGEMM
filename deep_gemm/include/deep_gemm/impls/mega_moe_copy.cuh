@@ -296,8 +296,8 @@ template <uint32_t BlockM, uint32_t NumRanks,
           uint32_t BlockK,
           uint32_t KTilesPerFlag, uint32_t ShapeK, uint32_t NumThreads,
           uint32_t SourceCapacity, uint32_t TopK, class SchedulerArguments, class BeforePublish>
-__device__ void run_copy_block(
-    const SchedulerArguments& sched, uint32_t total_m_blocks,
+__device__ void run_copy_block_strided(
+    const SchedulerArguments& sched, uint32_t total_m_blocks, uint32_t num_copy,
     char* smem_buf, uint32_t generation, BeforePublish before_publish)
 {
     constexpr uint32_t kStripeVectors = KTilesPerFlag * BlockK / 16;
@@ -311,8 +311,6 @@ __device__ void run_copy_block(
     static_assert(kStripeVectors % 32 == 0,
                   "each K stripe must contain a whole 32-int4 bulk wave");
 
-    // Keep this runtime load; constexpr added scalar waits in the EP16 check.
-    uint32_t num_copy = sched.num_copy_blocks;
     // Include the partial tail stripe when publishing readiness.
     constexpr uint32_t kNumStripes =
         math::ceil_div(kRowVectors, kStripeVectors);
@@ -373,6 +371,18 @@ __device__ void run_copy_block(
             }
         }
     }
+}
+
+template <uint32_t BlockM, uint32_t NumRanks,
+          uint32_t BlockK,
+          uint32_t KTilesPerFlag, uint32_t ShapeK, uint32_t NumThreads,
+          uint32_t SourceCapacity, uint32_t TopK, class SchedulerArguments, class BeforePublish>
+__device__ void run_copy_block(
+    const SchedulerArguments& sched, uint32_t total_m_blocks,
+    char* smem_buf, uint32_t generation, BeforePublish before_publish)
+{
+    run_copy_block_strided<BlockM, NumRanks, BlockK, KTilesPerFlag, ShapeK, NumThreads, SourceCapacity, TopK>(
+        sched, total_m_blocks, sched.num_copy_blocks, smem_buf, generation, before_publish);
 }
 
 }  // namespace deep_gemm::mega_moe_common

@@ -6,7 +6,7 @@ namespace deep_gemm::sched {
 
 // One plan is captured per geometry. A routed plan publishes a fresh decision
 // from dispatch counts on each replay, before either L1 grid touches its queue.
-enum class Fp4L1Grid { Single, Wide, Compact };
+enum class Fp4L1Grid { Single, Wide, Compact, FixedCompact };
 
 struct Fp4L1Rows {
     static constexpr uint32_t kCompact = 128;
