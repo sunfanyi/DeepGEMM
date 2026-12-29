@@ -496,6 +496,14 @@ struct MegaMoEMxfp4Kernel {
             }
             auto& shared = *reinterpret_cast<SharedStorage*>(smem_buf);
             auto* epilogue_smem = reinterpret_cast<char*>(&shared.epilogue);
+            ElementD* extra = nullptr;
+            if constexpr (WarpPipeline && !IndexedScatter && DG_MEGAMOE_SCATTER_SLOTS > 3) {
+                // Keep the original dynamic shared layout and reserve the additional
+                // BF16 stages separately. Producer and consumer share a stage index.
+                constexpr int excess = Epilogue::kPipelineSlots - Epilogue::kMainSlots;
+                __shared__ __align__(128) unsigned char slots[excess * 32 * BN * sizeof(ElementD)];
+                extra = reinterpret_cast<ElementD*>(slots);
+            }
             const int n = kIsLinear1 ? get<1>(mainloop.problem_shape) : N;
             const int k = kIsLinear1 ? get<2>(mainloop.problem_shape) : K;
             Scheduler scheduler{scheduler_params};
@@ -525,6 +533,7 @@ struct MegaMoEMxfp4Kernel {
                         __ppu_barrier_arrive(Epilogue::kFreeBarrier + slot, scatter_pipeline::kCtaThreads, 0);
 
                     Epilogue consumer{epilogue_params, shared.epilogue};
+                    consumer.additional = extra;
                     while (next_scatter(scheduler, m_block, n_block)) {
                         auto shape = ProblemShape{scheduler.curr_problem_m(), n, k, 1};
                         consumer.consume(shape, TileShape{}, make_coord(m_block, n_block, _, 0),
@@ -534,6 +543,7 @@ struct MegaMoEMxfp4Kernel {
                 }
             } else if constexpr (kContinue) {
                 Epilogue producer{epilogue_params, shared.epilogue};
+                    producer.additional = extra;
                 produce_with_prefetch(scheduler, mainloop, smem_buf, producer, epilogue_smem, sequence);
                 CUTLASS_PRAGMA_UNROLL
                 for (int slot = 0; slot < Epilogue::kPipelineSlots; ++slot)
@@ -597,6 +607,7 @@ struct MegaMoEMxfp4Kernel {
                     if constexpr (kIsLinear1) {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem);
                     } else if constexpr (WarpPipeline) {
+                        epilogue.additional = extra;
                         epilogue.produce(TileShape{}, m_block, accum, tiled_mma, tid, epilogue_smem, m, sequence);
                     } else {
                         epilogue(shape, TileShape{}, coord, accum, tiled_mma, residue, tid, epilogue_smem,

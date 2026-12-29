@@ -141,6 +141,18 @@ public:
         return info.warp_pipeline && info.block_m == 128;
     }
 
+    static int scatter_slots(const Args& a) {
+        // Three BF16 slots already reside in dynamic shared memory. A second
+        // bank uses the remaining six barrier IDs. Do not lose residency.
+        if (kIsLinear1 || !a.launch_info.warp_pipeline) return 3;
+        if (a.indexed_scatter) return 2;
+        const int bytes = a.launch_args.smem_size;
+        const int slot = 32 * a.launch_info.block_n * int(sizeof(uint16_t));
+        constexpr int capacity = deep_gemm_fp4_common::kPpuSmemCapacity;
+        const int resident = capacity / bytes;
+        return resident > 0 && capacity / (bytes + 3 * slot) == resident ? 6 : 3;
+    }
+
     static std::string generate_impl(const Args& a) {
         const auto& info = a.launch_info;
         mega::ReduceConfig reduce;
@@ -155,6 +167,7 @@ public:
 #define DG_MEGAMOE_MIRROR_ROWS {}
 #define DG_MEGAMOE_COMPACT_METADATA {}
 #define DG_MEGAMOE_OWNER_MODE {}
+#define DG_MEGAMOE_SCATTER_SLOTS {}
 #define DG_MEGAMOE_SPLIT_SYNC {}
 #define DG_MEGAMOE_L1_REGISTER_QUANT {}
 #include <deep_gemm/impls/sm89_fp4_fp4_mega_moe.cuh>
@@ -169,7 +182,7 @@ static void __instantiate_kernel() {{
 }}
 )", static_cast<int>(a.mirror_rows),
             static_cast<int>(kIsLinear1 && a.compact_metadata),
-            static_cast<int>(!kIsLinear1), static_cast<int>(a.split_sync), static_cast<int>(a.register_quant),
+            static_cast<int>(!kIsLinear1), scatter_slots(a), static_cast<int>(a.split_sync), static_cast<int>(a.register_quant),
             info.n, info.k, info.block_m, info.block_n, info.block_k, info.warp_m, info.warp_n, info.num_groups, info.num_stages,
             Ranks, kIsLinear1 ? "deep_gemm::MegaMoEPhaseKind::Linear1" : "deep_gemm::MegaMoEPhaseKind::Linear2",
             info.copy_blocks, info.k_tiles_per_flag, info.source_capacity, info.topk,
