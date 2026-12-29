@@ -71,6 +71,18 @@ struct MegaMoEMxfp4Kernel {
 #else
     using Mma = TiledMMA<Atom, WarpLayout>;
 #endif
+    using Rows = sched::Fp4L1Rows;
+    static constexpr bool kFixedCompact = Grid == sched::Fp4L1Grid::FixedCompact;
+    static constexpr bool kSingle = kFixedCompact || Grid == sched::Fp4L1Grid::Single;
+    static constexpr bool kCompact = kFixedCompact || Grid == sched::Fp4L1Grid::Compact;
+    static constexpr bool kPair = kCompact && K / BK <= KTilesPerFlag;
+    static_assert(!kCompact || (kIsLinear1 && BM == Rows::kCompact && BN == 256 && BK == 64 &&
+                  WM == 64 && WN == 64 && Stages == 4 && !AdaptiveRows && !HasReplicas &&
+                  N % BN == 0 && K % BK == 0), "invalid compact L1 geometry");
+
+    // Reuse the existing row-specialized MMA only for independent compact work.
+    // The paired tail still follows its own register and scale layout.
+    static constexpr bool kTrimCompact = kPair && kFixedCompact;
     using Mainloop = cutlass::gemm::collective::CollectiveMmaScaleFp4<
         cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
         cutlass::float4_t, cutlass::detail::TagToStrideA_t<cutlass::layout::RowMajor>,
@@ -85,7 +97,7 @@ struct MegaMoEMxfp4Kernel {
         typename OperandSFB::GmemTiledCopy, typename OperandSFB::SmemLayoutAtom,
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
-        WarpPipeline, AdaptiveRows>;
+        WarpPipeline, AdaptiveRows || kTrimCompact, kPair ? KTilesPerFlag : 0>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -103,20 +115,13 @@ struct MegaMoEMxfp4Kernel {
     using Scheduler = sched::SM89MegaMoEScheduler<
         N, K, BM, BN, Groups, Stage,
         Ranks, CopyBlocks, KTilesPerFlag, SourceCapacity, TopK, 2, IndexedScatter>;
-    using Rows = sched::Fp4L1Rows;
-    static constexpr bool kCompact = Grid == sched::Fp4L1Grid::Compact;
-    static constexpr bool kPair = kCompact && K / BK <= KTilesPerFlag;
-    static_assert(!kCompact || (kIsLinear1 && BM == Rows::kCompact && BN == 256 && BK == 64 &&
-                  WM == 64 && WN == 64 && Stages == 4 && !AdaptiveRows && !HasReplicas &&
-                  N % BN == 0 && K % BK == 0), "invalid compact L1 geometry");
-
     struct Kernel {
         static constexpr bool kInlineSelection = sched::Fp4L1Rows::select_in_dispatch(Ranks);
         CUTLASS_DEVICE static bool selected(layout::MegaMoESignals* signals) {
             // The previous launch has published one local decision. The exact
             // empty marker also skips a fixed grid, keeping the L2 protocol paired.
             const uint32_t choice = __ldbl(&signals->fp4_compact_l1);
-            if constexpr (Grid == sched::Fp4L1Grid::Single) return choice != comm::kEmptyGrid;
+            if constexpr (kSingle) return choice != comm::kEmptyGrid;
             return choice == uint32_t(kCompact);
         }
         using ProblemShape = Shape<int, int, int, int>;
@@ -306,6 +311,55 @@ struct MegaMoEMxfp4Kernel {
                 *reinterpret_cast<uint4*>(dest) = make_uint4(words[0], words[1], words[2], words[3]);
             }
         }
+        CUTLASS_DEVICE static void publish_full(const EpilogueParams& dst, unsigned row0, unsigned col,
+                                           const float* exchange) {
+            constexpr int pitch = BN / 2;
+            constexpr int channels = 32;
+            constexpr int groups_per_row = pitch / channels;
+            static_assert(BM * groups_per_row == 2 * MaxThreadsPerBlock && groups_per_row % 2 == 0);
+            __syncthreads();
+            // Assign both halves of one packed scale to the same thread.
+            constexpr int pairs_per_row = groups_per_row / 2;
+            const int row = threadIdx.x / pairs_per_row;
+            const int pair = threadIdx.x % pairs_per_row;
+            const int source_row = row;
+            unsigned packed = 0;
+    #pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                const int group = 2 * pair + part;
+                float values[channels];
+    #pragma unroll
+                for (int q = 0; q < channels; q += 4) {
+                    const int sw = permute(source_row, group * channels + q);
+                    const float4 v =
+                        *reinterpret_cast<const float4*>(exchange + source_row * pitch + sw);
+                    const int lo = (q / 8) * 8 + (q % 8) / 2;
+                    values[lo] = v.x;
+                    values[lo + 4] = v.y;
+                    values[lo + 1] = v.z;
+                    values[lo + 5] = v.w;
+                }
+                unsigned mx = 0;
+    #pragma unroll
+                for (int q = 0; q < channels; ++q) mx = max(mx, __float_as_uint(fabsf(values[q])));
+                const unsigned scale = deep_gemm::epilogue::quant::mxfp4_scale_bits(mx);
+                const float inv = deep_gemm::epilogue::quant::mxfp4_inverse(scale);
+                packed |= (scale >> 23) << (8 * part);
+                const auto output_row = int64_t(row0) + row;
+                unsigned words[channels / 8] = {};
+    #pragma unroll
+                for (int q = 0; q < channels; q += 2) {
+                    const unsigned b =
+                        deep_gemm::epilogue::quant::fp4_pair(values[q + 1] * inv, values[q] * inv);
+                    words[q / 8] |= b << (4 * (q % 8));
+                }
+                auto* dest = dst.ptr_D + output_row * (N / 4) + int64_t(col) * (BN / 4) +
+                             group * (channels / 2);
+                *reinterpret_cast<uint4*>(dest) = make_uint4(words[0], words[1], words[2], words[3]);
+            }
+        const auto offset = int64_t(col) * pairs_per_row + pair;
+            dst.ptr_SFD[offset * dst.shape_m + int64_t(row0) + row] = packed;
+        }
         // Keep full and paired fragments in separate instantiations. For
         // a pair, rebase A and SFA but preserve the full expert scale pitch.
         template <bool WithTail>
@@ -349,16 +403,36 @@ struct MegaMoEMxfp4Kernel {
                 stage<Rows::kTail, Tail>(tail, dst, live - BM, exchange + BM * BN / 2);
             } else {
                 Mainloop::compute_tile(p, problem, pos, head, threadIdx.x, storage);
+                // All threads have the same live row count. Full tiles need
+                // neither a partial lane mask nor a remapped source row.
+                if (live == BM) {
+                    stage<BM, MegaMoEMxfp4Kernel>(head, dst, BM, exchange);
+                    if constexpr (BM * (BN / 64) == 2 * MaxThreadsPerBlock && BN % 128 == 0) {
+                        publish_full(dst, row, col, exchange);
+                    } else {
+                        publish(dst, row, col, BM, exchange);
+                    }
+                    return;
+                }
                 stage<BM, MegaMoEMxfp4Kernel>(head, dst, live, exchange);
             }
             publish(dst, row, col, live, exchange);
         }
 
+        // Reserve the same CTAs for the scale partition and payload stripe.
+        // The data-copy loop reads its stride from the existing runtime parameters.
+        static constexpr unsigned budget(unsigned original) {
+            // At half the M extent, one wide panel becomes two copy tasks.
+            return original * (Rows::kWide / Rows::kCompact);
+        }
+        struct SupplyScheduler : Scheduler {
+            static constexpr unsigned kNumCopyBlocks = budget(CopyBlocks);
+        };
         CUTLASS_DEVICE void operator()(MainloopArguments mainloop, const EpilogueParams& epilogue_params,
                                       const SchedulerParams& scheduler_params, layout::MegaMoESignals* signals,
                                       char* smem_buf, const MegaMoEReplicaWeights& replicas, uint32_t generation,
                                       const layout::SymBuffer<Ranks>* scatter_buffer = nullptr) {
-            if constexpr (!kInlineSelection && Grid != sched::Fp4L1Grid::Single) {
+            if constexpr (!kInlineSelection && !kSingle) {
                 if (bool(__ldbl(&signals->fp4_compact_l1)) != kCompact) return;
             }
             if constexpr (kIsLinear1) {
@@ -366,13 +440,20 @@ struct MegaMoEMxfp4Kernel {
                               "dispatch preprocess must fit the GEMM shared allocation");
                 static_assert(sizeof(CopyRankMetadataShared<BM, Ranks>) <= SharedStorageSize,
                               "copy rank metadata must fit the GEMM shared allocation");
-                prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
-                    scheduler_params, signals, smem_buf, generation);
-
-                // Copy CTAs join the GEMM1 queue after finishing their own blocks.
-                if (blockIdx.x < CopyBlocks) {
-                    mega_moe_common::run_copy_block<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, SourceCapacity, TopK>(
-                        scheduler_params, scheduler_params.copy_grouped_layout[0], smem_buf, generation,
+                constexpr bool adjust = kPair && kFixedCompact;
+                const bool resize = adjust && budget(CopyBlocks) < gridDim.x;
+                if (resize) {
+                    prepare_expert_layout_and_reshape_sfa<SupplyScheduler, BM, MaxThreadsPerBlock>(
+                        scheduler_params, signals, smem_buf, generation);
+                } else {
+                    prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
+                        scheduler_params, signals, smem_buf, generation);
+                }
+                const unsigned workers = resize ? budget(scheduler_params.num_copy_blocks)
+                                                : scheduler_params.num_copy_blocks;
+                if (blockIdx.x < workers) {
+                    mega_moe_common::run_copy_block_strided<BM, Ranks, BK, KTilesPerFlag, K, MaxThreadsPerBlock, SourceCapacity, TopK>(
+                        scheduler_params, scheduler_params.copy_grouped_layout[0], workers, smem_buf, generation,
                         [](uint32_t, bool) {});
                 }
                 __ppu_prefetch_KSD((void*)scheduler_params.copy_grouped_layout);
@@ -394,7 +475,11 @@ struct MegaMoEMxfp4Kernel {
                     const uint32_t ticket = queue.current();
                     __syncthreads();
                     uint32_t i, j;
-                    if (!q.template select_work<BM, N / BN, 2>(ticket, i, j, index)) break;
+                    // Restrict neighboring M panels to one wave of double-buffered copy workers.
+                    // A short final group still follows the actual expert row count.
+                    constexpr int span = kPair && kFixedCompact
+                        ? (CopyBlocks >= Stages ? 2 * Stages : 2) : 2;
+                    if (!q.template select_work<BM, N / BN, span>(ticket, i, j, index)) break;
                     queue.claim(threadIdx.x);
                     auto work = kPair ? Rows::work(i, q.curr_problem_m()) : Rows::Work::Independent;
                     if constexpr (kPair) {

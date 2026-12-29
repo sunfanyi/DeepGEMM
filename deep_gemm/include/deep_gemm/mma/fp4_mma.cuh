@@ -70,7 +70,8 @@ template <
   deep_gemm::FP4DynamicTileId kDynamicTileId = deep_gemm::FP4DynamicTileId::Disabled,
   uint32_t SfaScaleBlocks_ = 0,
   bool WarpSpecialized_ = false,
-  bool AdaptiveRows = false>
+  bool AdaptiveRows = false,
+  uint32_t WholeStripeTiles = 0>
 struct CollectiveMmaScaleFp4
 {
   //
@@ -532,6 +533,25 @@ struct CollectiveMmaScaleFp4
     uint32_t ks_cur_stripe = 0;
     int sfa_next_bnd = SfaPartition0KTile;
     uint32_t sfa_cur_partition = 0;
+    // Only the compact caller with a full packed K payload uses this path.
+    // Its single payload flag is valid for every iteration of this ticket.
+    constexpr bool once_per_panel = SfaScaleBlocks > 0 && WholeStripeTiles >= SfaTotalKTiles;
+    if constexpr (once_per_panel) {
+      if (warp_idx == 0 && params_.copy_ready_flags != nullptr) {
+        deep_gemm::comm::wait_copy_stripe(params_.copy_ready_flags, params_.generation, 1u);
+      }
+      // Reuse the paired panel's lane mapping, including trailing empty partitions.
+      if (warp_idx == AIU_SFA_WARP && params_.sfa_ready_flags != nullptr) {
+        using SF = deep_gemm::FusedSfaPartitionLayout;
+        static_assert(SF::kNumPartitions <= 32);
+        if (lane_idx < SF::kNumPartitions &&
+            SF::partition_begin_scale_block(SfaScaleBlocks, lane_idx) < SfaScaleBlocks) {
+          while (deep_gemm::tix::ld_ready_flag_uncached(params_.sfa_ready_flags + lane_idx)
+                 != params_.generation) {}
+        }
+        __syncwarp();
+      }
+    }
     auto wait_stripe = [&]() {
       if constexpr (SfaScaleBlocks > 0) {
         volatile uint32_t* ks_flags = params_.copy_ready_flags;
@@ -542,7 +562,7 @@ struct CollectiveMmaScaleFp4
         // while warp 0 is polling the A-stripe ready flag; the later CTA-wide
         // cp_async wait + barrier still joins all four operand producers before
         // the first MMA reads shared memory.
-        if (warp_idx == 0 && ks_flags != nullptr &&
+        if (!once_per_panel && warp_idx == 0 && ks_flags != nullptr &&
             ks_loaded_k >= ks_next_bnd) {
           const uint32_t stripe_ready = ks_cur_stripe + 1;
           deep_gemm::comm::wait_copy_stripe(ks_flags, ks_generation, stripe_ready);
@@ -553,7 +573,7 @@ struct CollectiveMmaScaleFp4
         // touch each reshape partition.  These boundaries come from the shared
         // producer/consumer layout contract and BLOCK_K; K_TILES_PER_FLAG only
         // describes the separate FP4-copy stream and must not affect them.
-        if (warp_idx == AIU_SFA_WARP &&
+        if (!once_per_panel && warp_idx == AIU_SFA_WARP &&
             params_.sfa_ready_flags != nullptr &&
             sfa_cur_partition <
                 deep_gemm::FusedSfaPartitionLayout::kNumPartitions &&

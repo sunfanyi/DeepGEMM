@@ -178,6 +178,7 @@ static void __instantiate_kernel() {{
             Activation == GatedActivation::SwiGLUStep ? "SwiGLUStep" :
             Activation == GatedActivation::SwiGLUOAI ? "SwiGLUOAI" : "SwiGLU", info.has_linear_beta, info.fast_math,
             a.replica_weights.weights != nullptr, use_adaptive_rows(a),
+            a.grid == sched::Fp4L1Grid::FixedCompact ? "FixedCompact" :
             a.grid == sched::Fp4L1Grid::Compact ? "Compact" : a.grid == sched::Fp4L1Grid::Wide ? "Wide" : "Single",
             a.indexed_scatter,
             a.launch_args.smem_size, sizeof(a.mainloop), sizeof(a.epilogue), sizeof(a.scheduler),
@@ -324,6 +325,11 @@ static void launch_linear1(
                     // Compact panels transpose the fused activation in shared memory.
                     // The ordinary wide panel retains register quantization.
                     narrow.register_quant = false;
+                    if (expected_m - 1 >= 3 * int(sched::Fp4L1Rows::kCompact)) {
+                        narrow.grid = sched::Fp4L1Grid::FixedCompact;
+                        launch_gemm<Runtime>(narrow, expected_m);
+                        return;
+                    }
                     // Dispatch already computed the choice for larger groups.
                     if constexpr (!sched::Fp4L1Rows::select_in_dispatch(Ranks)) {
                         using Selection = Fp4L1SelectionRuntime;

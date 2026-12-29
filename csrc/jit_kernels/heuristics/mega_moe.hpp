@@ -263,19 +263,34 @@ static std::optional<MegaMoEL1Config> compact_fp4_l1(
     // expected_expert_rows includes a guard row. Under uniform top-k routing,
     // estimate how often the compact block would need another ticket.
     const int mean = expected_m - 1;
-    if (mean < bm || mean >= 3 * bm) return std::nullopt;
-    if (mean >= 2 * bm && !Rows::select_in_dispatch(ranks)) return std::nullopt;
-    const double variance = mean * (1.0 - double(topk) / (groups * ranks));
+    if (mean < bm) return std::nullopt;
+    const double variance = mean * (1.0 - double(topk) / (double(groups) * ranks));
     if (variance <= 0) return std::nullopt;
     const double sigma = std::sqrt(2.0 * variance);
-    double tiles = 1;
-    for (int edge = bm; edge < 4 * bm; edge += bm)
-        tiles += 0.5 * std::erfc((edge + 0.5 - mean) / sigma);
-    const double wide_tiles = mean < 2 * bm ? 1.0 :
-        1.0 + 0.5 * std::erfc((2 * bm + 0.5 - mean) / sigma);
-    if (tiles >= 1.8 * wide_tiles) return std::nullopt;
-
     const int stripe = aligned_copy_ktpf(k, bk);
+    if (mean >= 3 * bm) {
+        // A paired ticket shares B only for a single K stripe. Estimate how
+        // many panels can pair across all local experts and output columns.
+        // Keep the wide grid if that work cannot fill one wave of panels.
+        if (groups < 2 || k / bk > stripe) return std::nullopt;
+        const int64_t boundary = ((int64_t(mean) + bm) / (2 * bm)) * (2 * bm);
+        const auto above = [&](int64_t edge) {
+            return 0.5 * std::erfc((edge + 0.5 - mean) / sigma);
+        };
+        const double paired = above(boundary) - above(boundary + Rows::kTail);
+        if (2.0 * paired * groups * (n / bn) < wide.num_sms)
+            return std::nullopt;
+    } else {
+        // Only the two-grid case needs the original cross-rank vote.
+        if (mean >= 2 * bm && !Rows::select_in_dispatch(ranks)) return std::nullopt;
+        double tiles = 1;
+        for (int edge = bm; edge < 4 * bm; edge += bm)
+            tiles += 0.5 * std::erfc((edge + 0.5 - mean) / sigma);
+        const double wide_tiles = mean < 2 * bm ? 1.0 :
+            1.0 + 0.5 * std::erfc((2 * bm + 0.5 - mean) / sigma);
+        if (tiles >= 1.8 * wide_tiles) return std::nullopt;
+    }
+
     int bytes = std::get<0>(deep_gemm_fp4_common::get_smem_config_fp4(
         stages, bm, bn, warp, warp, bk, n, false, false));
     if (k <= stripe * bk) {

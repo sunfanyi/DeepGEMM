@@ -131,7 +131,10 @@ __global__ void mega_moe_pre_dispatch(
     // For shapes such as Hidden=7168, reserve warp 7 for slot claims.
     constexpr int kQuantWarps = 7;
     constexpr int kQuantThreads = kQuantWarps * 32;
-    constexpr bool kSeparateClaimWarp = !Int8 && (kQuantChunks % kQuantThreads) == 0;
+    // Reserve the last warp whenever all quantization work already fits in
+    // the first seven warps, or each round needs exactly seven warps.
+    constexpr bool kSeparateClaimWarp = !Int8 &&
+        (kQuantChunks <= kQuantThreads || kQuantChunks % kQuantThreads == 0);
     static_assert(SourceCapacity > 0,
                   "SourceCapacity must be positive");
     static_assert(TopK >= 1 && TopK <= 32,
