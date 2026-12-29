@@ -67,6 +67,9 @@ struct MegaMoEReduceParams {
     const float* weights;
     void* output;
     int tokens;
+    // Distance from the scatter plane to the reusable scale plane, in bytes.
+    // Occupies the previous trailing padding. Zero means BF16 only.
+    std::uint32_t fp8_offset = 0;
 };
 static_assert(sizeof(MegaMoEReduceParams) == 32);
 
