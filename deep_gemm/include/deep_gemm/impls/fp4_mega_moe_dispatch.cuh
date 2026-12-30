@@ -16,7 +16,7 @@ namespace deep_gemm {
 using mega_moe_common::CopyRankMetadataShared;
 using comm::resolve_fused_round_generation;
 
-template <class TileScheduler, uint32_t BlockM, uint32_t NumThreads>
+template <class TileScheduler, uint32_t BlockM, uint32_t NumThreads, bool PairFirst>
 __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
     const sched::MegaMoESchedulerArguments& sched, layout::MegaMoESignals* signals,
     char* smem_buf, uint32_t generation) {
@@ -49,7 +49,7 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
     const uint32_t* local_pushed_counts = buffers.staging_counts[parity].data<uint32_t>(signals);
 
     if (blockIdx.x == 0) {
-        prepare_expert_metadata<BlockM, kNumRanks, kNumLocalExperts, NumThreads>(
+        prepare_expert_metadata<BlockM, kNumRanks, kNumLocalExperts, NumThreads, true, PairFirst>(
             sched, signals, generation, smem, local_pushed_counts,
             gridDim.x - TileScheduler::kNumCopyBlocks);
     } else {
@@ -62,13 +62,20 @@ __device__ __forceinline__ void prepare_expert_layout_and_reshape_sfa(
             const uint32_t work_stride = gridDim.x - TileScheduler::kNumCopyBlocks;
             if (__ldbl(sched.copy_grouped_layout + 2) != 0) {
                 const uint32_t total_m_blocks = __ldbl(sched.copy_grouped_layout);
-                for (uint32_t work = blockIdx.x - TileScheduler::kNumCopyBlocks;
-                     work < total_m_blocks; work += work_stride) {
+                // Cover the original scale partitions for each copy team.
+                // Bound serial depth by the warp's compact-to-tail ratio.
+                constexpr uint32_t depth = deep_gemm::sched::Fp4L1Rows::kCompact / deep_gemm::sched::Fp4L1Rows::kTail;
+                const uint32_t wave = TileScheduler::kNumCopyBlocks * kSfaPartitions;
+                const uint32_t budget = max(wave, total_m_blocks / depth + (total_m_blocks % depth != 0));
+                const uint32_t producers = min(work_stride, budget);
+                const uint32_t producer = blockIdx.x - TileScheduler::kNumCopyBlocks;
+                for (uint32_t work = producer; producer < producers && work < total_m_blocks;
+                     work += producers) {
                     const int4 entry = __ldbl(reinterpret_cast<const int4*>(sched.copy_grouped_layout + 4) + work);
                     if (threadIdx.x == 0)
                         smem[kNumRanks] = entry.w;
                     const uint32_t row_begin = (work - entry.z) * BlockM;
-                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kSourceCapacity, kHidden, NumThreads, true>(
+                    reshape_sfa<kNumRanks, TileScheduler::kNumTopK, kSourceCapacity, kHidden, NumThreads, true, BlockM>(
                         buffers.staging_scales[parity].data<uint16_t>(signals),
                         buffers.staging_tokens[parity].data<uint32_t>(signals), sched.expert_rank_prefix,
                         entry.x, 0, sched.local_sfa_buf, smem, sched.src_info, row_begin, BlockM);

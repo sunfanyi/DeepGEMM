@@ -87,7 +87,7 @@ struct Int8FusedDispatch {
         const auto* counts = buffers.staging_counts[0].data<uint32_t>(base) +
             (generation & 1u) * (sched.staging.counts / sizeof(uint32_t));
         if (blockIdx.x == 0) {
-            prepare_expert_metadata<Scheduler::BLOCK_M, ranks, groups, Threads, false>(
+            prepare_expert_metadata<Scheduler::BLOCK_M, ranks, groups, Threads, false, false>(
                 sched, base, generation, reinterpret_cast<uint32_t*>(smem), counts);
         }
         wait_metadata(sched, generation);
