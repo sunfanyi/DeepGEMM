@@ -19,3 +19,12 @@ Run `python -m pytest -q tests/test_fp8_dense_pipeline.py` on a supported
 device. The tests compare against products of the actual quantized inputs
 and check output guards. For performance comparisons, use the same tile
 and grid settings and measure single-tile and multi-wave cases separately.
+
+## Separate scale storage
+
+For eligible three-stage tiles on M890, the operand buffers alone already
+use more than half the shared store. If each lane handles at most one scale
+per axis and both arrays fit in the remaining space, the first refill can
+issue the scale loads into independent storage. The final wait covers these
+loads before consumption. The successor can then refill its operands before
+the current scales are read. Other tiles retain the shared-stage barrier.
