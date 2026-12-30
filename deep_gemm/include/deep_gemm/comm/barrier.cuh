@@ -20,6 +20,8 @@ namespace deep_gemm::comm {
 // Arrival generations occupy 27 bits. Scatter notifications use a different slot.
 constexpr uint32_t kWideVote = kFusedRoundGenerationLimit + 1;
 constexpr uint32_t kSecondBoundary = kWideVote << 1;
+// No fingerprint is sent at the first boundary, so bit 29 can advertise participation.
+constexpr uint32_t kFirstBoundary = kSecondBoundary << 1;
 // Only an exact zero count can issue kEmpty. Regular fingerprints
 // occupy [0, kModulus), so neither shortcut can be a hash collision.
 constexpr uint32_t kModulus = 251u;
@@ -29,13 +31,15 @@ constexpr uint32_t kUnselectedGrid = 2u;
 constexpr uint32_t kEmptyGrid = 3u;
 static_assert(kSecondBoundary < kPreprocessMetadataReadyBit);
 
-template <uint32_t Ranks, uint32_t Experts>
+template <uint32_t Ranks, uint32_t Experts, bool FixedL1>
 __device__ __forceinline__ uint32_t sender_hint(
         uint32_t* counts, uint32_t routes, uint32_t& residue) {
     constexpr uint32_t groups = Experts / Ranks;
     const uint32_t expected = routes / groups;
     constexpr uint32_t wide = sched::Fp4L1Rows::kWide;
-    if (expected < wide || expected >= wide + wide / 2) return 0;
+    if (expected < wide)
+        return !FixedL1 && expected >= sched::Fp4L1Rows::kCompact ? kFirstBoundary : 0;
+    if (expected >= wide + wide / 2) return 0;
     const uint32_t lane = threadIdx.x % 32;
     const uint32_t warp = threadIdx.x / 32;
     __shared__ uint32_t peaks[32], sums[32], moments[32], vote, summary;
@@ -149,7 +153,7 @@ __device__ __forceinline__ void rank_arrive(
 
 // All CTA threads participate; writer_warp identifies the warps that published
 // payload, scales or route counts. The last CTA notifies peers after every release.
-template <uint32_t kWorldSize, uint32_t kNumExperts, bool Fp4>
+template <uint32_t kWorldSize, uint32_t kNumExperts, bool Fp4, bool FixedL1>
 __device__ __forceinline__ bool pre_dispatch_release(
         layout::MegaMoESignals& signals, const layout::SymBuffer<>& sym_buffer,
         uint32_t generation, bool writer_warp, uint32_t routes) {
@@ -176,7 +180,7 @@ __device__ __forceinline__ bool pre_dispatch_release(
         if constexpr (Fp4 && sched::Fp4L1Rows::select_in_dispatch(kWorldSize)) {
             static_assert(kWorldSize * 2 <= layout::kNumMaxRanks);
             uint32_t residue = 0;
-            arrival |= sender_hint<kWorldSize, kNumExperts>(counts, routes, residue);
+            arrival |= sender_hint<kWorldSize, kNumExperts, FixedL1>(counts, routes, residue);
             // A rank can skip the second boundary for an entire generation
             // cycle. Refresh every auxiliary slot on wrap, even if unused.
             // Receivers ignore these optional hints on generation two.

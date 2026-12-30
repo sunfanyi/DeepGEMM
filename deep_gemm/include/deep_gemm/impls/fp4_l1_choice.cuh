@@ -12,6 +12,7 @@ template <uint32_t Ranks, bool FixedL1 = false>
 __device__ __forceinline__ void select_fp4_grid(layout::MegaMoESignals* signals, layout::SymBuffer<> peers,
                                        const uint32_t* even, const uint32_t* odd, uint32_t groups, uint32_t generation) {
     bool cost_tails = false;
+    bool exchange_scores = false;
     static_assert(sched::Fp4L1Rows::select_in_dispatch(Ranks));
     {
         // Gather hints from the same volatile loads that observe the release.
@@ -25,6 +26,8 @@ __device__ __forceinline__ void select_fp4_grid(layout::MegaMoESignals* signals,
             }
             const auto wide = __ballot_sync(0xffffffffu, threadIdx.x >= Ranks || (tag & comm::kWideVote));
             const auto second = __ballot_sync(0xffffffffu, threadIdx.x >= Ranks || (tag & comm::kSecondBoundary));
+            const bool first = __ballot_sync(0xffffffffu, threadIdx.x >= Ranks ||
+                (tag & (comm::kFirstBoundary | comm::kSecondBoundary)) == comm::kFirstBoundary) == 0xffffffffu;
             // A wrapped generation can match a retired auxiliary tag.
             // Use exact counts on that round whenever the primary vote
             // alone cannot decide. The reset is ordered before scatter.
@@ -51,6 +54,7 @@ __device__ __forceinline__ void select_fp4_grid(layout::MegaMoESignals* signals,
                 const bool balanced = second == 0xffffffffu && moment % comm::kModulus == 0;
                 hints = light ? 2u : ((wide == 0xffffffffu || balanced ? comm::kWideVote : 0) |
                         (second == 0xffffffffu ? comm::kSecondBoundary : 0) | uint32_t(empty));
+                if (first) hints |= comm::kFirstBoundary;
             }
         }
         __syncthreads();
@@ -63,6 +67,7 @@ __device__ __forceinline__ void select_fp4_grid(layout::MegaMoESignals* signals,
             return;
         }
         cost_tails = hints & comm::kSecondBoundary;
+        exchange_scores = hints & (comm::kFirstBoundary | comm::kSecondBoundary);
     }
     // Preserve the arrival protocol and exact empty-grid decision above.
     // A single grid treats both nonempty scores identically.
@@ -89,9 +94,45 @@ __device__ __forceinline__ void select_fp4_grid(layout::MegaMoESignals* signals,
     const auto* bank = (generation & 1u) ? odd : even;
     __shared__ uint32_t compact[Ranks], wide[Ranks];
     const uint32_t lane = threadIdx.x % 32;
-    // Pack two destination ranks into one warp when a half warp
-    // covers all expert counters. Issue the remote loads concurrently.
-    if (groups % 4 == 0 && groups <= 64 && Ranks > blockDim.x / 32) {
+    // A unanimous boundary implies every sender runs this selector with
+    // the same cost model. With more experts than the maximum TopK, the
+    // capacity clamp cannot move a sender below its advertised boundary.
+    if (exchange_scores && generation != 2u && groups * Ranks > 32u) {
+        static_assert(Ranks <= sizeof(signals->fp4_l1_scores) / sizeof(uint32_t));
+        static_assert(layout::MegaMoESignals::kNumMaxExperts <= 2048);
+        if (threadIdx.x < 32) {
+            sched::Fp4L1Rows local;
+            for (uint32_t expert = lane; expert < groups; expert += 32) {
+                uint32_t rows = 0;
+                #pragma unroll
+                for (uint32_t sender = 0; sender < Ranks; ++sender)
+                    rows += __ldbl(bank + sender * groups + expert);
+                account(local, rows);
+            }
+            #pragma unroll
+            for (int step = 16; step; step >>= 1) {
+                local.compact += __shfl_down_sync(0xffffffffu, local.compact, step);
+                local.wide += __shfl_down_sync(0xffffffffu, local.wide, step);
+            }
+            // Fewer than 384*2048 routes and at most 128 experts per owner
+            // bound the two scores by 50176 and 50816. Zero marks a free slot.
+            const uint32_t score = __shfl_sync(0xffffffffu, (local.compact << 16) | local.wide, 0);
+            auto* slots = signals->fp4_l1_scores;
+            if (lane < Ranks)
+                __stbl(peers.map(slots, lane) + peers.rank_idx, score + 1u);
+            __syncwarp();
+            if (lane < Ranks) {
+                uint32_t value;
+                do { value = tix::ld_ready_flag_uncached(slots + lane); } while (!value);
+                // The scatter join retires all readers before the next publication.
+                __stbl(slots + lane, 0u);
+                compact[lane] = (value - 1u) >> 16;
+                wide[lane] = (value - 1u) & 0xffffu;
+            }
+        }
+    } else if (groups % 4 == 0 && groups <= 64 && Ranks > blockDim.x / 32) {
+        // Pack two destination ranks into one warp when a half warp
+        // covers all expert counters. Issue the remote loads concurrently.
         const uint32_t column = threadIdx.x & 15u;
         const uint32_t stride = groups / 4;
         for (uint32_t first = 0; first < Ranks; first += blockDim.x / 16) {

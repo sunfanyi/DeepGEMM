@@ -457,11 +457,11 @@ __global__ void mega_moe_pre_dispatch(
     bool pushed_scales = false;
     if constexpr (Int8)
         pushed_scales = !is_count_cta && token_block_idx < num_tokens && s_scale_batch[1] != 0;
-    const bool retired = comm::pre_dispatch_release<NumRanks, NumExperts, !Int8>(
+    const bool retired = comm::pre_dispatch_release<NumRanks, NumExperts, !Int8, FixedL1>(
         *base, sym_buffer, generation, is_count_cta || warp_id < TopK || pushed_scales, num_tokens * TopK);
     if constexpr (!Int8 && sched::Fp4L1Rows::select_in_dispatch(NumRanks)) {
         // Every local writer has already retired and the elected block
-        // has notified the peers. Wait only on the existing arrival slots.
+        // has notified the peers before entering the grid selection.
         constexpr uint64_t cap = uint64_t(NumRanks) * SourceCapacity;
         const uint64_t estimate = uint64_t(num_tokens) * TopK / kNumLocalExperts;
         const uint64_t mean = estimate < cap ? estimate : (cap ? cap - 1 : 0);

@@ -32,12 +32,15 @@ struct alignas(256) MegaMoESignals {
     // Each forward publishes dispatch, then scatter, before either slot is reused.
     alignas(128) uint32_t dispatch_arrivals[kNumMaxRanks];
     alignas(128) uint32_t scatter_arrivals[kNumMaxRanks];
+    // One packed score per owner in the padding before dispatch_counts.
+    uint32_t fp4_l1_scores[32];
     alignas(256) uint32_t dispatch_counts[2][kNumMaxExperts];
     alignas(256) uint32_t preprocess_ready[1 + kNumMaxExperts * FusedSfaPartitionLayout::kNumPartitions];
 };
 
 static_assert(offsetof(MegaMoESignals, fp4_compact_l1) == 32);
 static_assert(offsetof(MegaMoESignals, dispatch_arrivals) == 128);
+static_assert(offsetof(MegaMoESignals, dispatch_counts) == 768);
 static_assert(sizeof(MegaMoESignals) % 256 == 0);
 
 // Byte ranges only. Tensor dtype/shape/stride belong to the host API.

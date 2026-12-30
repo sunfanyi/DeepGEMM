@@ -19,3 +19,16 @@ Independent compact panels use three operand stages. Paired panels retain
 their existing storage and depth. Prefix scans use half warps. When multiple
 blocks prepare an expert's scales, each row resolves its source once before
 the block copies the scale vectors. The last writer still publishes readiness.
+
+## Distributed grid selection
+
+For 16 or 32 ranks, dispatch can select between two L1 grids on every
+replay. If all senders need the same cost model, each owner sums its local
+expert counts across senders and publishes its compact and wide costs.
+Take the two maxima independently. They can come from different owners.
+The balanced, light and empty shortcuts still precede the exchange.
+
+The scores use one word per owner in the existing signal padding. A reader
+clears its local slot before scatter joins the group. Mixed boundaries,
+a missing vote or a generation reset retain the direct count reads.
+Deploy the same dispatch protocol on every rank in the group.
