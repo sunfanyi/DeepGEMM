@@ -141,6 +141,15 @@ struct CollectiveMmaScaleFp4OverlapPrologue : Base_ {
     int lane_idx = threadIdx.x % 32;
     int aiu_warp_group_thread_idx = warp_idx * 32;
 
+    // Keep original copy-policy slices on a different set of physical
+    // warps. The shared consumers still use their own MMA thread layout.
+    int issuer = warp_idx;
+    int operand_thread = thread_idx;
+    if constexpr (Base::InterleaveScatterCopies) {
+      constexpr int half = Base::warp_on_m * Base::warp_on_n / 2;
+      issuer = (warp_idx >> 1) + (warp_idx & 1) * half;
+      operand_thread = issuer * 32 + lane_idx;
+    }
     int warp_m_idx = warp_idx % warp_on_m;
     int warp_n_idx = warp_idx / warp_on_m;
 
@@ -165,8 +174,8 @@ struct CollectiveMmaScaleFp4OverlapPrologue : Base_ {
     CUTE_STATIC_ASSERT_V(Int<DispatchPolicy::Stages>{} == size<2>(sB));        // PIPE
 
     // Partition the copying of A and B tiles across the threads
-    auto gmem_thr_copy_A = gmem_tiled_copy_A.get_slice(thread_idx);
-    auto gmem_thr_copy_B = gmem_tiled_copy_B.get_slice(thread_idx);
+    auto gmem_thr_copy_A = gmem_tiled_copy_A.get_slice(operand_thread);
+    auto gmem_thr_copy_B = gmem_tiled_copy_B.get_slice(operand_thread);
 
     Tensor tAgA = gmem_thr_copy_A.partition_S(gA);                             // (ACPY,ACPY_M,ACPY_K,k)
     Tensor tAsA = gmem_thr_copy_A.partition_D(sA);                             // (ACPY,ACPY_M,ACPY_K,PIPE)
@@ -179,8 +188,8 @@ struct CollectiveMmaScaleFp4OverlapPrologue : Base_ {
     Tensor sSFA = make_tensor(make_smem_ptr(storage.smem_sfa.data()), SmemLayoutSFA{});
     Tensor sSFB = make_tensor(make_smem_ptr(storage.smem_sfb.data()), SmemLayoutSFB{});
 
-    auto gmem_thr_copy_SFA = gmem_tiled_copy_SFA.get_thread_slice(thread_idx);
-    auto gmem_thr_copy_SFB = gmem_tiled_copy_SFB.get_thread_slice(thread_idx);
+    auto gmem_thr_copy_SFA = gmem_tiled_copy_SFA.get_thread_slice(operand_thread);
+    auto gmem_thr_copy_SFB = gmem_tiled_copy_SFB.get_thread_slice(operand_thread);
 
     Tensor tSFAgSFA = gmem_thr_copy_SFA.partition_S(gSFA);
     Tensor tSFAsSFA = gmem_thr_copy_SFA.partition_D(sSFA);
@@ -194,12 +203,12 @@ struct CollectiveMmaScaleFp4OverlapPrologue : Base_ {
       copy_aiu<SplitAIU>(
         mma.gmem_tiled_copy_A, a(_,_,_,k_idx), tAsA(_,_,_,slot),
         mma.gmem_tiled_copy_B, b(_,_,_,k_idx), tBsB(_,_,_,slot),
-        warp_idx
+        issuer
       );
-      if (warp_idx == AIU_SFA_WARP) {
+      if (issuer == AIU_SFA_WARP) {
         copy(mma.gmem_tiled_copy_SFA, sfa(_,_,_,k_idx), tSFAsSFA(_,_,_,slot));
       }
-      if (warp_idx == AIU_SFB_WARP) {
+      if (issuer == AIU_SFB_WARP) {
         copy(mma.gmem_tiled_copy_SFB, sfb(_,_,_,k_idx), tSFBsSFB(_,_,_,slot));
       }
     };
@@ -378,12 +387,12 @@ struct CollectiveMmaScaleFp4OverlapPrologue : Base_ {
       auto [next_params, next_problem, next_coord] = next_fn();
       Base next_mma(next_params, next_problem);
       auto next_inputs = next_mma.load_init(next_problem, next_coord, next_params);
-      auto next_thr_copy_A = next_mma.gmem_tiled_copy_A.get_slice(thread_idx);
-      auto next_thr_copy_B = next_mma.gmem_tiled_copy_B.get_slice(thread_idx);
+      auto next_thr_copy_A = next_mma.gmem_tiled_copy_A.get_slice(operand_thread);
+      auto next_thr_copy_B = next_mma.gmem_tiled_copy_B.get_slice(operand_thread);
       Tensor next_tAgA = next_thr_copy_A.partition_S(get<0>(next_inputs));
       Tensor next_tBgB = next_thr_copy_B.partition_S(get<1>(next_inputs));
-      auto next_thr_copy_SFA = next_mma.gmem_tiled_copy_SFA.get_thread_slice(thread_idx);
-      auto next_thr_copy_SFB = next_mma.gmem_tiled_copy_SFB.get_thread_slice(thread_idx);
+      auto next_thr_copy_SFA = next_mma.gmem_tiled_copy_SFA.get_thread_slice(operand_thread);
+      auto next_thr_copy_SFB = next_mma.gmem_tiled_copy_SFB.get_thread_slice(operand_thread);
       Tensor next_tSFAgSFA = next_thr_copy_SFA.partition_S(get<2>(next_inputs));
       Tensor next_tSFBgSFB = next_thr_copy_SFB.partition_S(get<3>(next_inputs));
       int next_k_load = 0;

@@ -789,7 +789,21 @@ void sm89_fp4_fp4_mega_moe_l2(typename Kernel::MainloopArguments mainloop, typen
         const int lane = threadIdx.x % 32;
         const int team = threadIdx.x / threads;
         const int limit = reduce.tokens;
-        for (int token = blockIdx.x * teams + team; token < limit; token += gridDim.x * teams) {
+        const int64_t width = int64_t(gridDim.x) * teams;
+        const int64_t contiguous = int64_t(blockIdx.x) * teams + team;
+        const int64_t block = int64_t(gridDim.x - 1 - blockIdx.x);
+        // Keep adjacent rows together in the final wave too. The publishing
+        // block receives the smaller count if this wave is uneven.
+        for (int64_t base = 0; base < limit; base += width) {
+            const uint32_t left = uint32_t(limit - base);
+            int64_t row = base + contiguous;
+            if (left < width) {
+                const uint32_t share = left / gridDim.x;
+                const uint32_t extra = left - share * gridDim.x;
+                if (team >= share + (block < extra)) break;
+                row = base + block * share + min(uint32_t(block), extra) + team;
+            }
+            const int token = int(row);
             const int id = lane < TopK ? int(__ldg(reduce.ids + int64_t(token) * TopK + lane)) : -1;
             const int peer = id < 0 ? 0 : id / Groups;
             uint32_t state = 1;

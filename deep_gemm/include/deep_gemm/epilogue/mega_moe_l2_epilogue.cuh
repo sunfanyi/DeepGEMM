@@ -327,6 +327,39 @@ private:
         const int row_lane = thread_idx / 32;
         const int column = (thread_idx % 32) * kVector;
         auto* local_tile_base = scatter_buffer.template get_base_ptr<__ppu_bfloat16*>() + n_base;
+        // The producer has released this slot. Prepare the destination
+        // once per row without reading any metadata for padded rows.
+        if constexpr (kWarpPipeline && kVector == 8 && kScatterWaitKiB == 0 &&
+                      kRowsPerSubtile <= 32 && kWorldSize <= 64 && (kRowsPerIteration & (kRowsPerIteration-1)) == 0) {
+            const int lane = thread_idx % 32;
+            const uint32_t route_row = (row_lane ^ (lane % kRowsPerIteration)) + lane * kRowsPerIteration;
+            layout::TokenSrcMetadata route{};
+            if (lane < kRowsPerSubtile && route_row < kSmemM &&
+                subtile_m_begin + route_row < valid_rows)
+                route = params_.src_info[uint64_t(global_row) + route_row];
+            const uint64_t position = (uint64_t(route.topk_idx) * params_.token_capacity +
+                                       route.token_idx) * N;
+            const auto address = reinterpret_cast<uint64_t>(
+                scatter_buffer.map(local_tile_base, route.rank_idx) + position);
+            const uint32_t local = __ballot_sync(0xffffffffu, route.rank_idx == scatter_buffer.rank_idx);
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < kRowsPerSubtile; ++i) {
+                const uint32_t row = (row_lane ^ (i % kRowsPerIteration)) + i * kRowsPerIteration;
+                const uint32_t lo = __shfl_sync(0xffffffffu, uint32_t(address), i);
+                const uint32_t hi = __shfl_sync(0xffffffffu, uint32_t(address >> 32), i);
+                auto* destination = reinterpret_cast<__ppu_bfloat16*>((uint64_t(hi) << 32) | lo);
+                const bool here = (local >> i) & 1u;
+                if (row < kSmemM && subtile_m_begin + row < valid_rows) {
+                    const auto* source = &shared_accumulator_stage(row, column);
+                    const auto packed = *reinterpret_cast<const uint4*>(source);
+                    if (here)
+                        __ppu_global_stbl_bulk_b32x4(destination, packed);
+                    else
+                        __ppu_remote_store_bulk_volatile_b32x4(destination, packed);
+                }
+            }
+            return;
+        }
         layout::TokenSrcMetadata metadata[kRowsPerSubtile];
         CUTLASS_PRAGMA_UNROLL
         for (int i = 0; i < kRowsPerSubtile; ++i) {

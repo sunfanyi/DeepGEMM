@@ -31,7 +31,8 @@ def test_reduce_output(mega_moe_group, monkeypatch, topk, split, short):
         pytest.skip("Scratch capacity assertions use eight ranks")
     groups, hidden, intermediate = 16, 2048, 2560
     sms = deep_gemm.get_num_sms()
-    rows = sms if short else max(512, 16 * sms)
+    # Leave a non-divisible final wave for the fused reduction.
+    rows = sms if short else max(512, 16 * sms) + 1
     rng = torch.Generator(device=device).manual_seed(13 + rank)
     x = torch.randn(rows, hidden, dtype=torch.bfloat16, device=device, generator=rng) * .5
     raw1 = _make_weights(groups, 2 * intermediate, hidden, .5, rng)

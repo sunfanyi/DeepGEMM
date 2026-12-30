@@ -58,7 +58,24 @@ def test_scatter_publication(mega_moe_group, hidden, intermediate, topk):
             y.fill_(float("nan"))
             graph.replay()
             copies.append((result.clone(), dst is None))
+        # Alternate local and remote destinations within a row, and leave
+        # holes at both ends of a subtile. Poison any unwritten output rows.
+        alternating = (rank + (local & 1)) % world
+        ids.copy_(local + alternating * topk)
+        ids[::31] = -1
+        ids[-1] = -1
+        y.fill_(float("nan"))
+        graph.replay()
+        partial = result.clone()
+        ids.copy_(local + rank * topk)
+        graph.replay()
+        restored = result.clone()
         torch.accelerator.synchronize()
+        torch.testing.assert_close(restored, ref, rtol=0, atol=0)
+        expected = ref.clone()
+        expected[::31] = 0
+        expected[-1] = 0
+        torch.testing.assert_close(partial, expected, rtol=0, atol=0)
         for actual, masked in copies:
             if masked:
                 assert torch.count_nonzero(actual) == 0
