@@ -541,6 +541,10 @@ struct MegaMoEMxfp4Kernel {
                     end = base + useful;
                     row_base -= rows;
                 }
+                // Each warp walks the physical copy table in ticket order.
+                // A CTA's tickets only increase, so a window is read at most once.
+                uint32_t next_panel = 0, compute_end = 0, compute_panel = 0;
+                uint4 entry{};
                 queue.prime(threadIdx.x);
                 while (true) {
                     const uint32_t ticket = queue.current();
@@ -565,6 +569,33 @@ struct MegaMoEMxfp4Kernel {
                         q.curr_cumsum_m = __shfl_sync(all_lanes, row_base, e);
                         sched::MegaMoETileOrder<columns, 1, span>::get_block_idx(
                             blocks, ticket - start * columns, i, j);
+                        q.curr_global_block_m_idx = q.curr_cumsum + i;
+                    } else if constexpr (kPair) {
+                        constexpr uint32_t columns = N / BN;
+                        const uint32_t panel = ticket / columns;
+                        while (panel >= compute_end && next_panel < index.num_m_blocks) {
+                            const uint32_t physical = next_panel + lane;
+                            const bool active = index.get_block(physical, q, entry) &&
+                                Rows::work(physical - entry.z, entry.y) != Rows::Work::Covered;
+                            const uint32_t live = __ballot_sync(all_lanes, active);
+                            const uint32_t prior = __popc(live & ((1u << lane) - 1u));
+                            compute_panel = active ? compute_end + prior : UINT32_MAX;
+                            compute_end += __popc(live);
+                            next_panel += 32;
+                        }
+                        if (panel >= compute_end) break;
+                        const uint32_t src = __ffs(__ballot_sync(all_lanes, compute_panel == panel)) - 1;
+                        q.curr_group_idx = __shfl_sync(all_lanes, entry.x, src);
+                        q.curr_group_m = __shfl_sync(all_lanes, entry.y, src);
+                        q.curr_cumsum = __shfl_sync(all_lanes, entry.z, src);
+                        q.curr_cumsum_m = __shfl_sync(all_lanes, entry.w, src);
+                        // Only the final panel can be covered. All preceding panels
+                        // keep their physical offset within the expert.
+                        const uint32_t local_panel = next_panel - 32 + src - q.curr_cumsum;
+                        const uint32_t blocks = math::ceil_div(q.curr_group_m, uint32_t(BM));
+                        const bool paired = Rows::work(blocks - 1, q.curr_group_m) == Rows::Work::Covered;
+                        sched::MegaMoETileOrder<columns, 1, span>::get_block_idx(
+                            blocks - uint32_t(paired), local_panel * columns + ticket % columns, i, j);
                         q.curr_global_block_m_idx = q.curr_cumsum + i;
                     } else if (!q.template select_work<BM, N / BN, span>(ticket, i, j, index)) break;
                     queue.claim(threadIdx.x);

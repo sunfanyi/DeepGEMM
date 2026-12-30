@@ -15,6 +15,13 @@ the same expert permutation from current row counts. A light independent
 tail can fill the last wave while paired work starts earlier. Row offsets
 and the order of experts in the result remain unchanged.
 
+For other single-stripe compact grids, each warp scans the copy table
+in windows of 32 physical panels. It excludes short tails already computed
+by the preceding panel and maps the remaining compute tickets back to
+physical panels. Tickets increase within a CTA, so the warp can reuse its
+current window without a separate compute table. Copy readiness still
+uses the original physical panel indices.
+
 Independent compact panels use three operand stages. Paired panels retain
 their existing storage and depth. Prefix scans use half warps. When multiple
 blocks prepare an expert's scales, each row resolves its source once before

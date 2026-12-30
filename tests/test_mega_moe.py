@@ -1367,6 +1367,10 @@ def test_mega_moe_smoke_routed_fp4_l1(mega_moe_group, hidden):
             weights[:active].fill_(1. / topk)
             spread = torch.arange(active * topk, device=x.device).view(active, topk) % case.experts
             local = spread % groups + owner * groups
+            # The last four experts get 257 rows each. Expert 14 pairs
+            # physical panels 31 and 32 across the warp window boundary.
+            crossing = local.clone()
+            crossing[0] += groups - topk
             # Move 192 rows each to two experts on owner 2. Its compact/wide costs
             # (288, 286) favor wide. Shifting one token on owner 1 gives
             # (280, 308), so the group peaks (288, 308) favor compact.
@@ -1392,7 +1396,7 @@ def test_mega_moe_smoke_routed_fp4_l1(mega_moe_group, hidden):
             choice = buf.buffer[32:36].view(torch.int32)
             try:
                 for routes, expected in ((spread, 0), (local, 0), (skew, 0), (split_peaks, 1),
-                                         (skew, 0), (random, 1), (partial, 0),
+                                         (crossing, 1), (skew, 0), (random, 1), (partial, 0),
                                          (light, 1), (hot, 0), (masked, 3), (random, 1)):
                     ids[:active].copy_(routes)
                     y.fill_(float("nan"))
