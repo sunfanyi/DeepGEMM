@@ -358,9 +358,25 @@ struct CollectiveMma<
     Tensor cSFA = get<2, 1>(load_inputs);
     Tensor cSFB = get<3, 1>(load_inputs);
 
-    int last_stage = k_tile_count % DispatchPolicy::Stages;
-    ElementScale * scale_a_smem_ptr = reinterpret_cast<ElementScale*>(tAsA(_,_,_,last_stage).data().get());
-    ElementScale * scale_b_smem_ptr = reinterpret_cast<ElementScale*>(tBsB(_,_,_,last_stage).data().get());
+    // On PPU0015 a block already using more than half the 256 KiB store
+    // has no second resident block to displace. Keep the dynamic ABI intact.
+    constexpr int capacity = 256 * 1024;
+    constexpr int scale_bytes = 2 * MaxThreadsPerBlock * sizeof(ElementScale);
+    constexpr bool separate_scales =
+        Overlap && cute::is_same_v<ArchTag, cutlass::arch::PPU0015> &&
+        DispatchPolicy::Stages == 3 && ScaleMsPerThread == 1 && ScaleNsPerThread == 1 &&
+        sizeof(SharedStorage) > capacity / 2 && sizeof(SharedStorage) + scale_bytes <= capacity;
+    ElementScale *scale_a_smem_ptr, *scale_b_smem_ptr;
+    if constexpr (separate_scales) {
+      __shared__ __align__(16) ElementScale sa[MaxThreadsPerBlock];
+      __shared__ __align__(16) ElementScale sb[MaxThreadsPerBlock];
+      scale_a_smem_ptr = sa;
+      scale_b_smem_ptr = sb;
+    } else {
+      const int last_stage = k_tile_count % DispatchPolicy::Stages;
+      scale_a_smem_ptr = reinterpret_cast<ElementScale*>(tAsA(_,_,_,last_stage).data().get());
+      scale_b_smem_ptr = reinterpret_cast<ElementScale*>(tBsB(_,_,_,last_stage).data().get());
+    }
     Tensor sSA = make_tensor(make_smem_ptr(scale_a_smem_ptr), SmemLayoutScaleA{});
     Tensor sSB = make_tensor(make_smem_ptr(scale_b_smem_ptr), SmemLayoutScaleB{});
 
@@ -543,9 +559,20 @@ CUTLASS_PRAGMA_UNROLL
             gmem_tiled_copy_B, tBgB(_,_,_,*k_tile_iter), tBsB(_,_,_,smem_pipe_write),
             warp_idx
           );
-        } else if (scaleCopySendDone == false) {
+        } else if (!separate_scales && !scaleCopySendDone) {
           copy_if(gmem_tiled_copy_scaleA, tSpSA, tSgSA(_,_,_,0), tSsSA(_,_,_,0));
           copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_,_,_,0), tSsSB(_,_,_,0));
+          scaleCopySendDone = true;
+        }
+        // The first refill follows a full CTA barrier. It can publish scales for
+        // the current tile even if the prologue exhausted the K dimension.
+        if (separate_scales && !scaleCopySendDone) {
+          if (thread_idx < CTA_M) {
+            copy_if(gmem_tiled_copy_scaleA, tSpSA, tSgSA(_,_,_,0), tSsSA(_,_,_,0));
+          }
+          if (thread_idx < CTA_N) {
+            copy_if(gmem_tiled_copy_scaleB, tSpSB, tSgSB(_,_,_,0), tSsSB(_,_,_,0));
+          }
           scaleCopySendDone = true;
         }
         cp_async_fence();
@@ -584,11 +611,14 @@ CUTLASS_PRAGMA_UNROLL
     //   print("    tSsSA="); print(tSsSA); print('\n');
     //   print_tensor(tSsSA);
     // }
-    copy(smem_tiled_copy_ScaleA, tCsSA_p(_,_,Int<0>{}), tCrSA_copy_view(_,_,Int<0>{}));
-    copy(smem_tiled_copy_ScaleB, tCsSB_p(_,Int<0>{},_), tCrSB_copy_view(_,Int<0>{},_));
+    if constexpr (!separate_scales) {
+      copy(smem_tiled_copy_ScaleA, tCsSA_p(_,_,Int<0>{}), tCrSA_copy_view(_,_,Int<0>{}));
+      copy(smem_tiled_copy_ScaleB, tCsSB_p(_,Int<0>{},_), tCrSB_copy_view(_,Int<0>{},_));
+    }
 
     if constexpr (Lookahead > 0) {
-      __syncthreads();
+      // The successor prologue reuses operand storage only.
+      if constexpr (!separate_scales) __syncthreads();
       auto next = next_tile();
       if (get<0>(next)) {
         auto successor = get<1>(next);
@@ -609,6 +639,10 @@ CUTLASS_PRAGMA_UNROLL
           cp_async_fence();
         }
       }
+    }
+    if constexpr (separate_scales) {
+      copy(smem_tiled_copy_ScaleA, tCsSA_p(_,_,Int<0>{}), tCrSA_copy_view(_,_,Int<0>{}));
+      copy(smem_tiled_copy_ScaleB, tCsSB_p(_,Int<0>{},_), tCrSB_copy_view(_,Int<0>{},_));
     }
     // dequantize
     CUTLASS_PRAGMA_UNROLL

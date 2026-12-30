@@ -6,17 +6,21 @@ import torch
 import deep_gemm
 
 
+@pytest.mark.parametrize("stages", [2, 3])
 @pytest.mark.parametrize("m,n,k", [
     (128, 128, 256),     # one tile, no successor
     (1024, 1024, 256),   # exactly two K stages
     (1025, 1088, 384),   # partial M and N tiles, one refill
     (1025, 1024, 1024),  # repeated buffer reuse
 ])
-def test_fp8_dense_pipeline(m, n, k):
+def test_fp8_dense_pipeline(m, n, k, stages):
     device = torch.get_device_module().current_device()
     # Limit the persistent grid so a block must process several tiles.
     # Use the public configuration tuple without changing global settings.
-    config = (1, 128, 128, 128, 64, 64, 2, (65536, 128, 0))
+    # The three-stage tile has a single resident block and enough room
+    # for separate scales. Exercise partial tiles and repeated successors.
+    tile = 256 if stages == 3 else 128
+    config = (1, tile, tile, 128, 64, 64, stages, (2 * tile * 128 * stages, 128, 0))
     storage = torch.full((m * n + 64,), -7, device=device, dtype=torch.bfloat16)
     out = storage[32:-32].view(m, n)
 
