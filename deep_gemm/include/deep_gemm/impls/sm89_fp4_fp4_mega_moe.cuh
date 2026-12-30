@@ -83,8 +83,10 @@ struct MegaMoEMxfp4Kernel {
     // Reuse the existing row-specialized MMA only for independent compact work.
     // The paired tail still follows its own register and scale layout.
     static constexpr bool kTrimCompact = kPair && kFixedCompact;
-    using Mainloop = cutlass::gemm::collective::CollectiveMmaScaleFp4<
-        cutlass::gemm::MainloopWithScalePPU0015Aiu<Stages>, Shape<Int<BM>, Int<BN>, Int<BK>>,
+    static constexpr bool kPairFirst = kTrimCompact && Groups <= 32;
+    template <int Depth>
+    using MathPipeline = cutlass::gemm::collective::CollectiveMmaScaleFp4<
+        cutlass::gemm::MainloopWithScalePPU0015Aiu<Depth>, Shape<Int<BM>, Int<BN>, Int<BK>>,
         cutlass::float4_t, cutlass::detail::TagToStrideA_t<cutlass::layout::RowMajor>,
         cutlass::float4_t, cutlass::detail::TagToStrideB_t<cutlass::layout::ColumnMajor>, Mma,
         typename OperandA::GmemTiledCopy, typename OperandA::SmemLayoutAtom,
@@ -98,6 +100,7 @@ struct MegaMoEMxfp4Kernel {
         FP4DynamicTileId::Disabled,
         kIsLinear1 ? math::ceil_div(K * 2, 64) : 0,
         WarpPipeline, AdaptiveRows || kTrimCompact, kPair ? KTilesPerFlag : 0>;
+    using Mainloop = MathPipeline<Stages>;
     using ActivationEpilogue = cutlass::epilogue::collective::EpilogueSiluAndMulPostQuant<
         StrideCD, StrideCD,
         cutlass::epilogue::thread::LinearCombination<
@@ -242,17 +245,53 @@ struct MegaMoEMxfp4Kernel {
                 const int base = (warp % wm + i * wm) * 16;
                 if (base >= live)
                     break;
-    #pragma unroll
-                for (int j = 0; j < BN / (16 * wn); ++j) {
+                if constexpr (Activation == GatedActivation::SiTU && FastMath && kHasLinearBeta) {
+                    // Limit live fragments to one half while issuing independent softcaps.
+                    constexpr int columns = BN / (16 * wn);
+                    const float beta = dst.activation.beta;
+                    const float linear = dst.activation.linear_beta;
+                    const float inv = __ppu_rcpf(beta);
+                    const float linv = __ppu_rcpf(linear);
     #pragma unroll
                     for (int half = 0; half < 2; ++half) {
                         const int row = base + lane / 4 + half * 8;
-                        const int x = (warp / wm + j * wn) * 8 + (lane % 4) * 2;
-                        const int k = half * 2;
-                        float2 values = make_float2(
-                            Act::apply(frag(k, i, j), frag(k + 1, i, j), dst.activation),
-                            Act::apply(frag(k + 4, i, j), frag(k + 5, i, j), dst.activation));
-                        *reinterpret_cast<float2*>(exchange + row * pitch + permute(row, x)) = values;
+                        float g[columns][2], u[columns][2], prob[columns][2];
+    #pragma unroll
+                        for (int j = 0; j < columns; ++j) {
+    #pragma unroll
+                            for (int p = 0; p < 2; ++p) {
+                                const float a = frag(half * 2 + 4 * p, i, j);
+                                const float b = frag(half * 2 + 4 * p + 1, i, j);
+                                g[j][p] = beta * __ppu_tanhf(a * inv);
+                                u[j][p] = linear * __ppu_tanhf(b * linv);
+                                prob[j][p] = Act::sigmoid(a, dst.activation);
+                            }
+                        }
+    #pragma unroll
+                        for (int j = 0; j < columns; ++j) {
+                            const int x = (warp / wm + j * wn) * 8 + (lane % 4) * 2;
+                            auto apply = [&](int p) {
+                                const float gb = g[j][p];
+                                const float ub = u[j][p];
+                                return (prob[j][p] * gb) * ub;
+                            };
+                            *reinterpret_cast<float2*>(exchange + row * pitch + permute(row, x)) =
+                                make_float2(apply(0), apply(1));
+                        }
+                    }
+                } else {
+    #pragma unroll
+                    for (int j = 0; j < BN / (16 * wn); ++j) {
+    #pragma unroll
+                        for (int half = 0; half < 2; ++half) {
+                            const int row = base + lane / 4 + half * 8;
+                            const int x = (warp / wm + j * wn) * 8 + (lane % 4) * 2;
+                            const int k = half * 2;
+                            float2 values = make_float2(
+                                Act::apply(frag(k, i, j), frag(k + 1, i, j), dst.activation),
+                                Act::apply(frag(k + 4, i, j), frag(k + 5, i, j), dst.activation));
+                            *reinterpret_cast<float2*>(exchange + row * pitch + permute(row, x)) = values;
+                        }
                     }
                 }
             }
@@ -372,7 +411,11 @@ struct MegaMoEMxfp4Kernel {
             const auto pos = make_coord((row - shift) / BM, col, _, 0);
             const int e = q.problem_index();
             const uint64_t first = q.curr_cumsum_m;
-            typename Mainloop::Params p{};
+            // The paired tail still owns a full-depth scratch allocation.
+            // Independent panels can refill a shorter ring in the same space.
+            using Loop = MathPipeline<kTrimCompact && !WithTail ? 3 : Stages>;
+            static_assert(sizeof(typename Loop::SharedStorage) <= SharedStorageSize);
+            typename Loop::Params p{};
             p.problem_shape = {height, N, K};
             p.ptr_A = reinterpret_cast<const typename Mainloop::ElementA*>(meta.local_data_buf) + (first + shift) * K;
             p.ptr_B = source.ptr_B + q.curr_offset_b();
@@ -402,7 +445,7 @@ struct MegaMoEMxfp4Kernel {
                 stage<BM, MegaMoEMxfp4Kernel>(head, dst, BM, exchange);
                 stage<Rows::kTail, Tail>(tail, dst, live - BM, exchange + BM * BN / 2);
             } else {
-                Mainloop::compute_tile(p, problem, pos, head, threadIdx.x, storage);
+                Loop::compute_tile(p, problem, pos, head, threadIdx.x, storage);
                 // All threads have the same live row count. Full tiles need
                 // neither a partial lane mask nor a remapped source row.
                 if (live == BM) {
@@ -443,10 +486,10 @@ struct MegaMoEMxfp4Kernel {
                 constexpr bool adjust = kPair && kFixedCompact;
                 const bool resize = adjust && budget(CopyBlocks) < gridDim.x;
                 if (resize) {
-                    prepare_expert_layout_and_reshape_sfa<SupplyScheduler, BM, MaxThreadsPerBlock>(
+                    prepare_expert_layout_and_reshape_sfa<SupplyScheduler, BM, MaxThreadsPerBlock, kPairFirst>(
                         scheduler_params, signals, smem_buf, generation);
                 } else {
-                    prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock>(
+                    prepare_expert_layout_and_reshape_sfa<Scheduler, BM, MaxThreadsPerBlock, kPairFirst>(
                         scheduler_params, signals, smem_buf, generation);
                 }
                 const unsigned workers = resize ? budget(scheduler_params.num_copy_blocks)
@@ -470,6 +513,34 @@ struct MegaMoEMxfp4Kernel {
                 __shared__ uint32_t next;
                 sched::MegaMoEWorkQueue queue{reinterpret_cast<uint32_t*>(scheduler_params.copy_grouped_layout + 1), &next};
                 sched::IndexedMegaMoEBlocks index{scheduler_params.copy_grouped_layout, q.num_aligned_m_blocks};
+                // One source lane per local expert. Copy flags still address physical panels.
+                constexpr bool prune = kPairFirst;
+                constexpr uint32_t all_lanes = 0xffffffffu;
+                const uint32_t lane = threadIdx.x & 31u;
+                uint32_t rows = 0, end = 0, base = 0, row_base = 0, copy_start = 0;
+                if constexpr (prune) {
+                    if (lane < Groups)
+                        rows = __ldbl(reinterpret_cast<const uint32_t*>(scheduler_params.grouped_layout) + lane);
+                    const uint32_t panels = rows / BM + (rows % BM != 0);
+                    const bool covered = panels > 1 && Rows::work(panels - 1, rows) == Rows::Work::Covered;
+                    const uint32_t useful = panels - uint32_t(covered);
+                    end = panels;
+                    row_base = rows;
+                    #pragma unroll
+                    for (uint32_t delta = 1; delta < 32; delta <<= 1) {
+                        const uint32_t previous = __shfl_up_sync(all_lanes, end, delta);
+                        const uint32_t prior_rows = __shfl_up_sync(all_lanes, row_base, delta);
+                        if (lane >= delta) {
+                            end += previous;
+                            row_base += prior_rows;
+                        }
+                    }
+                    const auto offsets = paired_panel_offsets(lane, panels, rows, end - panels);
+                    copy_start = offsets.copy;
+                    base = offsets.compute;
+                    end = base + useful;
+                    row_base -= rows;
+                }
                 queue.prime(threadIdx.x);
                 while (true) {
                     const uint32_t ticket = queue.current();
@@ -479,7 +550,23 @@ struct MegaMoEMxfp4Kernel {
                     // A short final group still follows the actual expert row count.
                     constexpr int span = kPair && kFixedCompact
                         ? (CopyBlocks >= Stages ? 2 * Stages : 2) : 2;
-                    if (!q.template select_work<BM, N / BN, span>(ticket, i, j, index)) break;
+                    if constexpr (prune) {
+                        constexpr uint32_t columns = N / BN;
+                        const uint32_t panel = ticket / columns;
+                        // Expert lanes stay in logical order, so both interval bounds matter.
+                        const uint32_t mask = __ballot_sync(all_lanes, panel - base < end - base);
+                        if (!mask) break;
+                        const uint32_t e = __ffs(mask) - 1;
+                        const uint32_t start = __shfl_sync(all_lanes, base, e);
+                        const uint32_t blocks = __shfl_sync(all_lanes, end, e) - start;
+                        q.curr_group_idx = e;
+                        q.curr_group_m = __shfl_sync(all_lanes, rows, e);
+                        q.curr_cumsum = __shfl_sync(all_lanes, copy_start, e);
+                        q.curr_cumsum_m = __shfl_sync(all_lanes, row_base, e);
+                        sched::MegaMoETileOrder<columns, 1, span>::get_block_idx(
+                            blocks, ticket - start * columns, i, j);
+                        q.curr_global_block_m_idx = q.curr_cumsum + i;
+                    } else if (!q.template select_work<BM, N / BN, span>(ticket, i, j, index)) break;
                     queue.claim(threadIdx.x);
                     auto work = kPair ? Rows::work(i, q.curr_problem_m()) : Rows::Work::Independent;
                     if constexpr (kPair) {

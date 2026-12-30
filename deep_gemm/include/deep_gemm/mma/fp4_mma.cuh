@@ -769,6 +769,27 @@ struct CollectiveMmaScaleFp4
             cute::mma_unpack(tiled_mma, result, a, b, c, scale);
           }
         }
+      } else if constexpr (once_per_panel && AdaptiveRows) {
+        constexpr int ActiveM = Rows / RowsPerGroup;
+        constexpr int ActiveN = decltype(size<1>(tCrB))::value;
+        static_assert(decltype(size<1>(tCrA))::value * RowsPerGroup == BlockM);
+        static_assert(decltype(size<1>(tCrSFA))::value == 1);
+        auto scale = make_tensor<uint32_t>(Int<4>{});
+        constexpr int sN = decltype(size<1>(tCrB))::value / decltype(size<1>(tCrSFB))::value;
+        CUTLASS_PRAGMA_UNROLL
+        for (int item = 0; item < ActiveM * ActiveN; ++item) {
+            const int mm = item / ActiveN;
+            const int nn = (mm & 1) ? ActiveN - 1 - item % ActiveN : item % ActiveN;
+            auto a = tCrA(_, mm, k_block);
+            auto b = tCrB(_, nn, k_block);
+            auto c = src_accum(_, mm, nn);
+            auto result = accum(_, mm, nn);
+            scale[0] = tCrSFA(0, 0, k_block);
+            scale[1] = tCrSFB(0, nn / sN, k_block);
+            scale[2] = mm;
+            scale[3] = nn % sN;
+            cute::mma_unpack(tiled_mma, result, a, b, c, scale);
+        }
       } else {
         cute::gemm(tiled_mma, accum, tCrA(_,_,k_block), tCrSFA(_,_,k_block), tCrB(_,_,k_block), tCrSFB(_,_,k_block), src_accum);
       }

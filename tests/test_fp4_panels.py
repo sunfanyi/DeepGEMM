@@ -12,7 +12,7 @@ from test_mega_moe import _capture_pipeline, _compile_kernels, _make_weights, _p
 def test_panel_boundaries(mega_moe_group, hidden, intermediate, capfd, monkeypatch):
     rank, world = dist.get_rank(), dist.get_world_size()
     device = torch.accelerator.current_accelerator()
-    if world not in (8, 16, 32):
+    if world not in (8, 16, 32, 64):
         pytest.skip("Requires a full peer group")
     groups = topk = 8
     experts, capacity = world * groups, 1152
@@ -61,7 +61,13 @@ def test_panel_boundaries(mega_moe_group, hidden, intermediate, capfd, monkeypat
                 elif "tile:[128,256,64]" in l1:
                     assert "bm:128" in trace
             graph, result = _capture_pipeline(step)
-            for route in (routes, local, None, routes):
+            # Even ranks donate two different tails to a neighbor. Column
+            # zero keeps a light tail while column one can pair its last panel.
+            donated = local.expand(capacity, -1).clone()
+            if rank % 2 == 0:
+                donated[:64, 0] += groups
+                donated[:32, 1] += groups
+            for route in (routes, local, donated, None, donated, routes):
                 ids.fill_(-1)
                 if route is not None:
                     ids[:rows].copy_(route if route.ndim == 1 else route[:rows])

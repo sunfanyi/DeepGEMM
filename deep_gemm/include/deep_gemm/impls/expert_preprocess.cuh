@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deep_gemm/scheduler/mega_moe_fp4_tiles.cuh>
 #include <deep_gemm/comm/barrier.cuh>
 #include <cute/algorithm/tuple_algorithms.hpp>
 #include <cute/numeric/math.hpp>
@@ -10,9 +11,38 @@
 
 namespace deep_gemm {
 
+struct Fp4PanelOffsets {
+    uint32_t copy;
+    uint32_t compute;
+};
+
+__device__ __forceinline__ Fp4PanelOffsets paired_panel_offsets(
+    uint32_t lane, uint32_t panels, uint32_t rows, uint32_t first) {
+    using Rows = sched::Fp4L1Rows;
+    const bool paired = panels > 1 && Rows::work(panels - 1, rows) == Rows::Work::Covered;
+    const uint32_t pairs = __ballot_sync(0xffffffffu, paired);
+    if (!pairs) return {first, first};
+    const uint32_t regular = __ballot_sync(0xffffffffu, panels && !paired);
+    const uint32_t prior = pairs & ((1u << lane) - 1u);
+    const Fp4PanelOffsets linear{first, first - __popc(prior)};
+    if (!regular) return linear;
+    const uint32_t tail = rows % Rows::kCompact;
+    const uint32_t half = __ballot_sync(0xffffffffu,
+        !paired && tail && tail <= Rows::kCompact / 2);
+    // A one-hot bit later in the mask dominates all earlier bits. If the
+    // last occupied lane is already a light tail, keep the original order.
+    const uint32_t cheap = half ? half : regular;
+    if (cheap > ((regular ^ cheap) | pairs)) return linear;
+    const uint32_t pivot = uint32_t(__ffs(cheap) - 1);
+    const uint32_t span = __shfl_sync(0xffffffffu, panels, pivot);
+    const uint32_t end = __shfl_sync(0xffffffffu, first + panels, 31);
+    const uint32_t copy = lane == pivot ? end - span : first - (lane > pivot ? span : 0u);
+    return {copy, copy - __popc(lane == pivot ? pairs : prior)};
+}
+
 // CTA0 builds and publishes rank prefixes and expert layouts for copy and compute.
 template <uint32_t BlockM, uint32_t NumRanks, uint32_t NumLocalExperts,
-          uint32_t NumThreads, bool ReshapeSfa = true, class SchedulerArguments>
+          uint32_t NumThreads, bool ReshapeSfa, bool PairFirst, class SchedulerArguments>
 __device__ __forceinline__ void prepare_expert_metadata(
     const SchedulerArguments& sched, layout::MegaMoESignals* signals,
     uint32_t generation, uint32_t* smem_workspace,
@@ -52,65 +82,46 @@ __device__ __forceinline__ void prepare_expert_metadata(
     else
         __syncthreads();
 
-    // Keep each expert's rank counts next to each other in shared memory.
+    // Small groups scan independent experts. Keep all lanes participating in shuffles.
+    constexpr unsigned width = 16;
+    static_assert(NumThreads % 32 == 0 && width <= 32 && (width & (width - 1)) == 0);
+    constexpr uint32_t group_count = NumThreads / width;
+    constexpr uint32_t items = (NumRanks + width - 1) / width;
+    const uint32_t lane = threadIdx.x % width;
+
     #pragma unroll
-    for (uint32_t tid = threadIdx.x; tid < total_pairs;
-         tid += NumThreads) {
-        uint32_t src_rank = tid / NumLocalExperts;
-        uint32_t local_expert = tid % NumLocalExperts;
-        pair_counts[local_expert * NumRanks + src_rank] = __ldbl(
-            local_pushed_counts + tid);
-    }
-    __syncthreads();
-
-    // Use aligned vector loads for the rank counts.
-    constexpr uint32_t kCountVecElements = NumRanks < 4 ? NumRanks : 4;
-    struct alignas(kCountVecElements * sizeof(uint32_t)) CountVec {
-        uint32_t data[kCountVecElements];
-    };
-    constexpr uint32_t kNumCountVecs = NumRanks / kCountVecElements;
-    constexpr uint32_t kBatchVecs = kNumCountVecs < 4 ? 1 : 4;
-    for (uint32_t e = threadIdx.x; e < NumLocalExperts;
-         e += NumThreads) {
-        CountVec* rank_counts = reinterpret_cast<CountVec*>(
-            pair_counts + e * NumRanks);
-        uint32_t total = 0;
+    for (uint32_t base = 0; base < NumLocalExperts; base += group_count) {
+        const uint32_t expert = base + threadIdx.x / width;
+        const uint32_t src = lane * items;
+        uint32_t prefix[items];
+        uint32_t local = 0;
         #pragma unroll
-        for (uint32_t base = 0; base < kNumCountVecs;
-             base += kBatchVecs) {
-            CountVec counts[kBatchVecs];
-
-            #pragma unroll
-            for (uint32_t v = 0; v < kBatchVecs; ++v)
-                counts[v] = rank_counts[base + v];
-
-            #pragma unroll
-            for (uint32_t v = 0; v < kBatchVecs; ++v) {
-                #pragma unroll
-                for (uint32_t r = 0; r < kCountVecElements; ++r) {
-                    total += counts[v].data[r];
-                    counts[v].data[r] = total;
-                }
-            }
-
-            #pragma unroll
-            for (uint32_t v = 0; v < kBatchVecs; ++v)
-                rank_counts[base + v] = counts[v];
+        for (uint32_t j = 0; j < items; ++j) {
+            if (expert < NumLocalExperts && src + j < NumRanks)
+                local += __ldbl(local_pushed_counts + uint64_t(src + j) * NumLocalExperts + expert);
+            prefix[j] = local;
         }
-        masked_m[e] = total;
-        expert_counts[e] = total;
-        expert_m_blocks[e] = (total + BlockM - 1) / BlockM;
-        // CTA0 visits each expert once. Count valid routes even when their weight is zero.
-        if (cumulative_local_expert_recv_stats != nullptr)
-            atomicAdd(cumulative_local_expert_recv_stats + e, static_cast<int32_t>(total));
+        uint32_t inclusive = local;
+        #pragma unroll
+        for (uint32_t delta = 1; delta < width; delta *= 2) {
+            const auto prev = __shfl_up_sync(0xffffffffu, inclusive, delta);
+            if (lane >= delta) inclusive += prev;
+        }
+        if (expert < NumLocalExperts) {
+            #pragma unroll
+            for (uint32_t j = 0; j < items; ++j)
+                if (src + j < NumRanks)
+                    expert_rank_prefix[uint64_t(expert) * NumRanks + src + j] =
+                        inclusive - local + prefix[j];
+            if (lane == width - 1) {
+                masked_m[expert] = inclusive;
+                expert_counts[expert] = inclusive;
+                expert_m_blocks[expert] = inclusive / BlockM + (inclusive % BlockM != 0);
+                if (cumulative_local_expert_recv_stats != nullptr)
+                    atomicAdd(cumulative_local_expert_recv_stats + expert, static_cast<int32_t>(inclusive));
+            }
+        }
     }
-    __syncthreads();
-
-    // Publish the rank prefixes before lane 0 reuses pair_counts[0].
-    for (uint32_t pair = threadIdx.x; pair < total_pairs; pair += NumThreads)
-        expert_rank_prefix[pair] = pair_counts[pair];
-
-    // All warps must finish reading prefixes before lane 0 reuses this slot.
     __syncthreads();
     uint32_t& share_rows = smem_workspace[0];
     // Scan experts a warp at a time, keeping both block and row offsets.
@@ -137,8 +148,13 @@ __device__ __forceinline__ void prepare_expert_metadata(
                     row_scan += prior_rows;
                 }
             }
+            uint32_t first = block_scan - blocks;
+            if constexpr (PairFirst) {
+                static_assert(ReshapeSfa && NumLocalExperts <= 32 && BlockM == deep_gemm::sched::Fp4L1Rows::kCompact);
+                first = paired_panel_offsets(lane, blocks, rows, first).copy;
+            }
             if (e < NumLocalExperts) {
-                expert_block_offsets[e] = block_prefix + block_scan - blocks;
+                expert_block_offsets[e] = block_prefix + first;
                 expert_row_offsets[e] = row_prefix + row_scan - rows;
             }
             block_prefix += __shfl_sync(0xffffffff, block_scan, 31);
@@ -188,7 +204,7 @@ __device__ __forceinline__ void prepare_expert_metadata(
 
 // Put each expert's scales in GEMM order after metadata is ready.
 template <uint32_t NumRanks, uint32_t TopK, uint32_t SourceCapacity,
-          uint32_t Hidden, uint32_t NumThreads, bool WholeK = false>
+          uint32_t Hidden, uint32_t NumThreads, bool WholeK = false, uint32_t ChunkRows = 0>
 __device__ __forceinline__ void reshape_sfa(
     const uint16_t* __restrict__ staging,
     const uint32_t* __restrict__ token_base,
@@ -228,6 +244,53 @@ __device__ __forceinline__ void reshape_sfa(
     const auto sfa_base_m = FusedSfaPartitionLayout::row_offset(compact_base_m, expert_local);
     uint16_t* dst_expert = local_sfa_buf +
         static_cast<uint64_t>(sfa_base_m) * kScaleBlocks;
+
+    if constexpr (ChunkRows != 0) {
+        static_assert(WholeK && NumThreads % kWarpThreads == 0);
+        constexpr unsigned vectors = kScaleBlocks / 8;
+        auto* row_rank = smem_rank_prefix + NumRanks + 1;
+        auto* row_token = row_rank + ChunkRows;
+        for (uint32_t local = threadIdx.x; local < rows_in_chunk; local += NumThreads) {
+            const uint32_t row = row_begin + local;
+            // Empty source intervals have equal ends. Find the first strict upper bound.
+            uint32_t owner = 0, first = 0;
+            #pragma unroll
+            for (uint32_t step = math::next_power_of_two(NumRanks) / 2; step; step /= 2) {
+                const uint32_t r = owner + step;
+                if (r < NumRanks) {
+                    const auto end = smem_rank_prefix[r - 1];
+                    if (row >= end) {
+                        owner = r;
+                        first = end;
+                    }
+                }
+            }
+            const uint64_t source = uint64_t(expert_local) * NumRanks + owner;
+            const auto slot = __ldbl(token_base + source * SourceCapacity + (row - first));
+            const uint32_t token = slot / TopK;
+            src_info[uint64_t(compact_base_m) + row] = {owner, token, slot % TopK};
+            row_rank[local] = owner;
+            row_token[local] = token;
+        }
+        __syncthreads();
+        // Warps split the scale vectors of each row across the entire CTA.
+        const uint32_t warp = threadIdx.x / kWarpThreads;
+        const uint32_t lane = threadIdx.x % kWarpThreads;
+        for (uint32_t local = lane; local < rows_in_chunk; local += kWarpThreads) {
+            const auto offset = uint64_t(row_rank[local]) * SourceCapacity + row_token[local];
+            const auto* block = reinterpret_cast<const int4*>(staging + offset * kScaleBlocks);
+            const uint32_t row = row_begin + local;
+            #pragma unroll
+            for (uint32_t v = warp; v < vectors; v += kWarps) {
+                const auto value = __ldbl(block + v);
+                const auto* elements = reinterpret_cast<const uint16_t*>(&value);
+                #pragma unroll
+                for (uint32_t i = 0; i < 8; ++i)
+                    __stbl(dst_expert + row + uint64_t(v * 8 + i) * sfa_stride, elements[i]);
+            }
+        }
+        return;
+    }
 
     // Use idle warps for more rows without adding vector work per row.
     constexpr uint32_t kVectors = kScaleBlocks / 8;
