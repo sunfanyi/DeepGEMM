@@ -221,6 +221,11 @@ struct CollectiveMmaScaleFp4
        size<1>(TileShape{}) != 256);
   static constexpr int AIU_SFA_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 2) ? 2 : 0;
   static constexpr int AIU_SFB_WARP = (SplitAIU && (warp_on_m * warp_on_n) > 3) ? 3 : 0;
+  // Scatter runs eight compute warps beside the return warps. Interleave
+  // the four operand issuers with compute-only warps on that path.
+  static constexpr bool InterleaveScatterCopies =
+      WarpSpecialized_ && AdaptiveRows && SplitAIU && warp_on_m * warp_on_n == 8 &&
+      AIU_SFA_WARP == 2 && AIU_SFB_WARP == 3;
 
   struct SharedStorage
   {
