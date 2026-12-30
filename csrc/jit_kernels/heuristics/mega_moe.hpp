@@ -281,7 +281,9 @@ static std::optional<MegaMoEL1Config> compact_fp4_l1(
         if (2.0 * paired * groups * (n / bn) < wide.num_sms)
             return std::nullopt;
     } else {
-        // Only the two-grid case needs the original cross-rank vote.
+        // Beyond one warp of peers the standalone vote scans all sender-owner
+        // pairs on every rank. Keep the single wide grid in that regime.
+        if (ranks > Rows::kWarpSize) return std::nullopt;
         if (mean >= 2 * bm && !Rows::select_in_dispatch(ranks)) return std::nullopt;
         double tiles = 1;
         for (int edge = bm; edge < 4 * bm; edge += bm)
